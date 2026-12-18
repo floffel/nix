@@ -19,15 +19,15 @@
   nixpkgs.overlays = [
     (final: prev: {
       php84 =
-        if prev.lib.versionOlder prev.php84.version "8.4.27"
+        if prev.lib.versionOlder prev.php84.version "8.4.28"
         then
           prev.php84.buildEnv
             {
               phpAttrsOverrides = (_: {
-                version = "8.4.27";
+                version = "8.4.28";
                 src = prev.fetchurl {
-                  url = "https://www.php.net/distributions/php-8.4.27.tar.bz2";
-                  hash = "sha256-slMKh3xyL0sIyeF0owywi6wrfhkD7m6eMV8KqfX4LCQ=";
+                  url = "https://www.php.net/distributions/php-8.4.28.tar.bz2";
+                  hash = "sha256-sjqhvlt0YprWJP0BNlwOTfbYh4RzmD8zc0lDPvNJwfc=";
                 };
               });
               extensions = { enabled, ... }:
@@ -219,7 +219,7 @@
   systemd.services.nginx = lib.mkIf config.services.nginx.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
-  systemd.services.kanidmd = lib.mkIf config.services.kanidm.enableServer {
+  systemd.services.kanidmd = lib.mkIf config.services.kanidm.server.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
 

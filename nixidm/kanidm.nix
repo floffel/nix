@@ -343,7 +343,12 @@
     # Use the build of kanidm that ships the kanidm-provision tooling used by the
     # declarative provisioning hook below. The versioned package is required
     # (the unversioned `kanidm` alias has been removed from nixpkgs).
-    package = pkgs.kanidm_1_11.withSecretProvisioning;
+    # 1.12 because nixpkgs flags kanidm-with-secret-provisioning-1.11.2 with
+    # known vulnerabilities, so 1.11 can no longer be built. The upgrade
+    # raises the domain level on first start (kanidmd refuses to boot until
+    # `kanidmd domain upgrade` has run); it is one-way, so a snapshot is
+    # mandatory before switching this container.
+    package = pkgs.kanidm_1_12.withSecretProvisioning;
 
     server = {
       enable = true;

@@ -1353,7 +1353,10 @@ in
   services.nextcloud = {
     enable = true;
     hostName = "cloud.minnecker.com";
-    package = pkgs.nextcloud33;
+    # 34 (EOL of 33 is 2027-02-28). Nextcloud must be upgraded one major at a
+    # time, so this is 33 -> 34 and not 33 -> 35; apps come from the matching
+    # nextcloud34Packages set below.
+    package = pkgs.nextcloud34;
 
     datadir = "/var/lib/nextcloud-data";
 
@@ -1492,7 +1495,7 @@ in
     # Install the OIDC client application
     extraAppsEnable = true;
     extraApps = {
-      inherit (pkgs.nextcloud33Packages.apps) user_oidc calendar contacts;
+      inherit (pkgs.nextcloud34Packages.apps) user_oidc calendar contacts;
     };
   };
 

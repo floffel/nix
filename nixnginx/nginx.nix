@@ -298,6 +298,40 @@ in
         };
       };
 
+      # identity.minnecker.com — WireGuard-over-WebSocket fallback entry point.
+      #
+      # Lets a WireGuard client on a network that blocks UDP/VPN reach the
+      # tunnel inside a real TLS session. No DNS or certificate change was
+      # needed: the zone's `* IN CNAME px` already resolves this name and the
+      # `*.minnecker.com` wildcard cert (nixnsd/acme.nix) already covers it.
+      #
+      # Clients must connect with wss:// (websocket), never https:// (http2):
+      # nginx turns h2 streams into http/1.1 and wstunnel cannot multiplex
+      # over that, so an https:// client fails. The server auto-detects which
+      # one was used, so nothing here has to change to support both later.
+      "identity.minnecker.com" = {
+        forceSSL = true;
+        sslCertificate = "/var/lib/secrets/ssl/minnecker.com/fullchain.pem";
+        sslCertificateKey = "/var/lib/secrets/ssl/minnecker.com/key.pem";
+        locations."/" = {
+          proxyPass = "http://127.0.0.1:8470";
+          extraConfig = ''
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            # A tunnel is one long-lived request: no read timeout, and no
+            # buffering, or nginx chops the stream up.
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+            proxy_buffering off;
+            proxy_request_buffering off;
+          '';
+        };
+      };
+
       # app.substitution.art
       "app.substitution.art" = {
         forceSSL = true;
@@ -1159,6 +1193,40 @@ in
     # SMTP AUTH PLAIN when re-authenticating to the backend), which blocked
     # OAuth2-based mail authentication. Dovecot and Postfix now handle TLS
     # and all auth mechanisms (XOAUTH2 + PLAIN) directly.
+  };
+
+  # 3b. WireGuard-over-WebSocket fallback (wstunnel)
+  #
+  # nginx terminates TLS for identity.minnecker.com (vhost above) and proxies
+  # the websocket to this plain ws listener; wstunnel then forwards UDP to the
+  # WireGuard listener on nixwireguard (CT 100).
+  #
+  # `restrict-to` is the important line: it pins this box to exactly one
+  # destination. Without it wstunnel is an open relay into the internal
+  # networks. nixwireguard itself is not touched here -- see AGENTS.md.
+  #
+  # Nothing in this block is a secret. The websocket path prefix is
+  # obfuscation only; what actually protects the tunnel is `restrict-to`
+  # plus WireGuard's own key authentication, since an unauthenticated peer
+  # cannot do anything useful against port 51820.
+  services.wstunnel = {
+    enable = true;
+    servers.wireguard = {
+      listen = {
+        host = "127.0.0.1";
+        port = 8470;
+        # nginx does TLS; wstunnel speaks plain websocket on loopback.
+        enableHTTPS = false;
+      };
+      settings = {
+        restrict-to = [
+          {
+            host = "10.10.10.5";
+            port = 51820;
+          }
+        ];
+      };
+    };
   };
 
   # 4. Roundcube Webmail Service Configuration

@@ -167,6 +167,87 @@
         classification = [ "attack.T1595" ];
       };
     }
+    {
+      # Credential brute force. Nothing here caught the December flood.
+      #
+      # open-webui answers a bad login with 400, and no installed auth scenario
+      # matches 400: crowdsecurity/http-generic-bf and the LePresidente ones key
+      # off 401/403. So 18,114 failed logins against one host produced exactly
+      # zero alerts and zero bans, which is the answer to "why did the firewall
+      # not block it". The hardening in nginx.nix then made those routes answer
+      # 403 at the edge, so a repeat of the same attack now presents as a flood
+      # of POSTs answered 403 -- which is what this filter matches.
+      #
+      # 60 failures against a leak of one per 30 s. The measured attack ran at
+      # 0.2 requests/s, so it fills the bucket in about six minutes; the
+      # household's worst realistic case is a person mistyping a password or one
+      # git client with stale credentials, which is single digits and leaks away
+      # inside half an hour. Deliberately biased high, per the operator's
+      # instruction that a false ban of the shared NAT egress is worse than a
+      # slower ban of an attacker.
+      #
+      # Grouped per host as well as per address, so a client that misbehaves
+      # against one vhost cannot spend this budget against another.
+      type = "leaky";
+      name = "local/http-auth-bf-relaxed";
+      description = "Credential brute force against login endpoints, relaxed for shared NAT egress";
+      filter = "evt.Meta.service == 'http' && evt.Parsed.verb == 'POST' && evt.Meta.http_status in ['400', '401', '403']";
+      groupby = "evt.Meta.source_ip + '/' + evt.Parsed.target_fqdn";
+      capacity = 60;
+      leakspeed = "30s";
+      # No `duration`: the sentence comes from the remediation profiles below.
+      reprocess = true;
+      labels = {
+        remediation = true;
+        service = "http";
+        behavior = "http:brute-force";
+        label = "HTTP Auth Brute Force (relaxed)";
+        confidence = 2;
+        spoofable = 0;
+        classification = [ "credentialAccess.T1110" ];
+      };
+    }
+    {
+      # The missing volume scenario.
+      #
+      # The December flood was 5,144 POSTs to a single path, answered 422. It
+      # matched nothing, for three separate reasons: local/http-probing-relaxed
+      # counts DISTINCT paths, so one path repeated forever is one event;
+      # local/http-crawl-relaxed is GET/HEAD-only and counts distinct file names;
+      # and no capacity-shaped scenario was installed at all. An attacker could
+      # repeat one failing request indefinitely without ever producing a
+      # distinct key.
+      #
+      # This is the one that counts events instead of variety, so `distinct` is
+      # deliberately absent. 429 is in the list on purpose: the hub's
+      # nginx-req-limit-exceeded is stopped from banning further down (its
+      # throttle is already the mitigation), and without this an unlimited 429
+      # flood would again be invisible.
+      #
+      # 500 failures against a leak of one per minute. The worst legitimate
+      # bursts actually measured on this box are ~101 distinct 404s from one
+      # logged-in browse session of a private repository's PR list and ~90 from a
+      # forgejo-cli run, so 500 keeps roughly a five-fold margin over ordinary
+      # tooling, which is the bias the operator asked for. The attack was
+      # 5,144, and fills this at its own measured rate in under an hour.
+      type = "leaky";
+      name = "local/http-error-repeat";
+      description = "Sustained volume of failing requests from one ip, relaxed for shared NAT egress";
+      filter = "evt.Meta.service == 'http' && evt.Meta.http_status in ['400', '401', '403', '404', '422', '429'] && evt.Parsed.static_ressource == 'false'";
+      groupby = "evt.Meta.source_ip + '/' + evt.Parsed.target_fqdn";
+      capacity = 500;
+      leakspeed = "1m";
+      reprocess = true;
+      labels = {
+        remediation = true;
+        service = "http";
+        behavior = "http:scan";
+        label = "Repeated Request Failures (relaxed)";
+        confidence = 1;
+        spoofable = 0;
+        classification = [ "attack.T1595" ];
+      };
+    }
   ];
 
   # Stop the hub copies of these three scenarios from banning. They are the
@@ -212,9 +293,22 @@
       # way for the operator to lock himself out.
       name = "local_auth_bf_remediation";
       filters = [
-        "Alert.Remediation == true && Alert.GetScope() == 'Ip' && Alert.Scenario in ['crowdsecurity/http-generic-bf', 'LePresidente/http-generic-401-bf', 'LePresidente/http-generic-403-bf']"
+        "Alert.Remediation == true && Alert.GetScope() == 'Ip' && Alert.Scenario in ['local/http-auth-bf-relaxed', 'crowdsecurity/http-generic-bf', 'LePresidente/http-generic-401-bf', 'LePresidente/http-generic-403-bf']"
       ];
       decisions = [ { type = "ban"; duration = "1h"; } ];
+      on_success = "break";
+    }
+    {
+      # Volume-shaped failure floods. The signal is real -- 500 failing requests
+      # from one address is not a person -- but the shape is the same one that
+      # took the household offline in November, so the sentence stays short
+      # enough that a misjudgement is a hiccup and not a lost working session.
+      # 30 m also means an attacker who rotates gets re-banned on every address.
+      name = "local_error_repeat_remediation";
+      filters = [
+        "Alert.Remediation == true && Alert.GetScope() == 'Ip' && Alert.Scenario in ['local/http-error-repeat']"
+      ];
+      decisions = [ { type = "ban"; duration = "30m"; } ];
       on_success = "break";
     }
     # Re-declared upstream defaults: everything else that asks for remediation.

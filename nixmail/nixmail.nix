@@ -1506,23 +1506,33 @@ EOF
     # CrowdSec Postfix parser does not match journald; keep only the working
     # Dovecot acquisition here.
   } (if crowdsecTyped then {
-    # nixos-26.11: config.yaml content under settings.config, acquisitions as a
+    # nixos-26.11: settings.config is the config.yaml body, acquisitions is a
     # first-class option.
-    settings.config.general = {
+    #
+    # WARNING about this block: settings.config is a *freeform* submodule, so
+    # evaluation accepts any key at all. Two wrong guesses here both evaluated
+    # cleanly and then failed at activation, because `crowdsec -t` in
+    # ExecStartPre rejects unknown fields:
+    #
+    #   * settings.general.X does NOT become settings.config.general.X. The old
+    #     option was named "general" as a name for "the config.yaml body", not
+    #     as a key inside it -- the `general` level has to be dropped.
+    #   * settings.lapi.credentialsFile does NOT become
+    #     api.server.credentials_path: crowdsec's LocalApiServerCfg has no such
+    #     field. Machine credentials belong to the *client*, which is also what
+    #     the packaged default config.yaml shows.
+    #
+    # The keys must match ${cfg.package}/share/crowdsec/config/config.yaml for
+    # the packaged CrowdSec version, not the 26.05 option names. Check with
+    # `crowdsec -c <merged> -t` before rebuilding a host on it.
+    settings.config = {
+      api.client.credentials_path = "/var/lib/crowdsec/mail-machine.yaml";
       api.server = {
         enable = false;
         listen_uri = "127.0.0.1:8080";
       };
       prometheus.listen_addr = "0.0.0.0";
     };
-    # The LAPI machine credentials. settings.lapi.credentialsFile still exists
-    # on 26.11 but only as a deprecated alias whose value is *computed from*
-    # settings.config.api.server.credentials_path, so leaving the old name in
-    # place aborts the evaluation with "cannot find attribute
-    # 'services.crowdsec.settings.lapi.credentialsFile'" rather than doing
-    # nothing -- the alias has to be avoided, not merely tolerated.
-    settings.config.api.server.credentials_path =
-      "/var/lib/crowdsec/mail-machine.yaml";
     settings.acquisitions = [
       {
         source = "journalctl";

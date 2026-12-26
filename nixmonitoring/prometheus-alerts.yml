@@ -380,6 +380,54 @@ groups:
             OIDC secret into the containers. Without them nixmatrix,
             nixpostgresql, nixidm and nixnginx cannot start after a disk loss.
 
+      - alert: HostSecretsBackupNeverSucceeded
+        # The verdict, not the side effect. HostSecretsArchiveStale above only
+        # sees the local archive, and the one failure this fleet actually had
+        # (2026-11-01 to 2026-12-26: a stale host copy of the script wrote a
+        # valid archive every night and then failed its off-host check) kept
+        # that rule green for eight weeks.
+        expr: px_host_secrets_backup_last_success_timestamp_seconds == 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The host-secrets backup has never reported success"
+          description: >
+            backup-host-secrets.sh has not passed both its checks since the
+            stamp file existed. journalctl -u host-secrets-backup.service, then
+            compare the sha256 it logs with the copy in the repository.
+
+      - alert: HostSecretsBackupStale
+        # 26 h matches MAX_AGE_HOURS in scratch/backup-host-secrets.sh: the job
+        # is timed for 02:30, so one missed night is already a broken timer or a
+        # failing run.
+        expr: px_host_secrets_backup_age_seconds > 93600
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host-secrets backup has had no success for {{ $value | humanizeDuration }}"
+          description: >
+            The nightly job did not run or did not confirm the off-host copy.
+            There is no second copy of the shared secrets and LXC configs.
+
+      - alert: HostSecretsVerdictMetricMissing
+        # Absent means the sampler on the host is older than this rule, which is
+        # the same drift that caused the original incident: the host has no
+        # checkout of the repository, so nothing but an alert notices when its
+        # scripts stop matching the committed ones.
+        expr: absent(px_host_secrets_backup_last_success_timestamp_seconds)
+          and on() px_pmxcfs_mounted
+        for: 45m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The host does not report its host-secrets backup verdict"
+          description: >
+            px-host-metrics.sh on the Proxmox host predates this metric or is
+            not running. Reinstall it from scratch/ and restart
+            px-host-metrics.service.
+
       - alert: PmxcfsNotMounted
         # If /etc/pve is not mounted, it is an empty directory, and the nightly
         # host backup happily stores an empty directory and reports success.

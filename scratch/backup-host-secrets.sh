@@ -23,10 +23,28 @@
 # Usage:  backup-host-secrets.sh [--keep N]
 # Exit:   0 when the local archive is good and the S3 copy is fresh,
 #         non-zero otherwise.
+#
+# Every failure mode here was silent for eight weeks (2026-11-01 to 2026-12-26),
+# so this script now reports its own verdict in two machine-readable ways:
+#
+#   * a success stamp under $STAMP_FILE, exported by px-host-metrics.sh as
+#     px_host_secrets_backup_last_success_timestamp_seconds and alerted on in
+#     nixmonitoring/prometheus-alerts.yml;
+#   * its own sha256 in the log, so "the host copy is not the repo copy" is one
+#     command to check instead of a mystery.
+#
+# That second line is what would have caught this without any monitoring: the
+# host ran a stale pre-fix copy from 2026-11-01 while the repository had long
+# since been corrected, and it failed every night unnoticed because the only
+# metric that existed (px_host_secrets_archive_age_seconds) measured the local
+# archive -- which the broken script still wrote successfully.
 
 set -uo pipefail
 
 LOCAL_DIR=/var/backups/host-secrets
+# Written only after both checks pass. px-host-metrics.sh reads it; it is not an
+# archive, so the prune glob below never matches it.
+STAMP_FILE=${STAMP_FILE:-/var/backups/host-secrets/.last-success}
 # Repository coordinates of the off-host copy (Garage bucket "pxbackup").
 RESTIC_ENV=/etc/px-backup.env
 # px-s3-backup.sh runs at 23:30, this check at 02:30; anything older than this
@@ -62,6 +80,13 @@ log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 fail=0
 
 mkdir -p "$LOCAL_DIR" || exit 1
+
+# Identify the code that is actually running. The host has no checkout of this
+# repository, so the only way to notice that it drifted from the committed
+# version is to compare this hash with `sha256sum
+# scratch/backup-host-secrets.sh` in the repo. Reinstall from the repo with
+# scratch/install-host-secrets-backup.sh.
+log "script $0 sha256=$(sha256sum "$0" 2>/dev/null | cut -c1-64)"
 
 # "-C /" keeps members relative to / (var/lib/secrets/...), so restoring is
 # "tar -C / -xf archive" with no surprise directory layout.
@@ -158,6 +183,23 @@ s3_fresh() {
 
 if ! s3_fresh; then
   fail=1
+fi
+
+if [ "$fail" -eq 0 ]; then
+  # The verdict has to be readable by something other than this script's exit
+  # code: a oneshot that fails at 02:30 leaves nothing behind that monitoring
+  # looks at, which is precisely how eight weeks of failures stayed quiet.
+  # Written to a temp name and renamed so a reader never sees a truncated stamp,
+  # and the *write* is what is tested -- an old stamp from a previous night
+  # would satisfy a `-s` check and turn a broken write path into a logged
+  # success.
+  if date +%s >"${STAMP_FILE}.tmp" 2>/dev/null \
+     && mv -f "${STAMP_FILE}.tmp" "$STAMP_FILE" 2>/dev/null; then
+    log "backup finished successfully"
+  else
+    echo "ERROR: could not record the success stamp in $STAMP_FILE" >&2
+    fail=1
+  fi
 fi
 
 exit $fail

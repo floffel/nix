@@ -26,6 +26,8 @@ OUT_DIR=${OUT_DIR:-/var/lib/prometheus/node-exporter}
 OUT=${OUT:-$OUT_DIR/px.prom}
 STATUS=${STATUS:-/root/upgrade/status}
 SECRETS_DIR=${SECRETS_DIR:-/var/backups/host-secrets}
+# Written by backup-host-secrets.sh only when both its checks pass.
+SECRETS_STAMP=${SECRETS_STAMP:-/var/backups/host-secrets/.last-success}
 
 NOW=$(date +%s)
 
@@ -123,6 +125,26 @@ sage=$(( NOW - newest_epoch ))
 [ "$newest_epoch" -eq 0 ] && sage=$(( NOW ))
 help px_host_secrets_archive_age_seconds "Seconds since the newest host-secrets archive was written"
 emit "px_host_secrets_archive_age_seconds $sage"
+
+# ...but archive freshness alone is not a verdict, and this is the metric that
+# lied: from 2026-11-01 to 2026-12-26 the host ran a stale copy of the backup
+# script that wrote a valid local archive every night and then failed its
+# off-host check. px_host_secrets_archive_age_seconds stayed green the whole
+# time. This series reports the job's own verdict instead of its side effect,
+# so "the archive is fine but the backup is broken" finally becomes visible.
+secrets_ok=0
+if [ -r "$SECRETS_STAMP" ]; then
+  secrets_ok=$(head -1 "$SECRETS_STAMP" 2>/dev/null | tr -cd '0-9')
+  case "${secrets_ok:-0}" in ''|*[!0-9]*) secrets_ok=0 ;; esac
+fi
+[ -z "$secrets_ok" ] && secrets_ok=0
+help px_host_secrets_backup_last_success_timestamp_seconds "Unix time of the last run of backup-host-secrets.sh that passed both its checks; 0 when there is no such record"
+emit "px_host_secrets_backup_last_success_timestamp_seconds $secrets_ok"
+soage=$(( NOW - secrets_ok ))
+[ "$soage" -lt 0 ] && soage=0
+[ "$secrets_ok" -eq 0 ] && soage=$(( NOW ))
+help px_host_secrets_backup_age_seconds "Seconds since backup-host-secrets.sh last passed both its checks"
+emit "px_host_secrets_backup_age_seconds $soage"
 
 # ----------------------------------------------------------------------- ZFS ---
 # node_exporter's zfs collector reports IO counts and pool state, but reads them

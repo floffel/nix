@@ -1,0 +1,9 @@
+# 15-minute backup watchdog. Installed as /etc/systemd/system/px-backup-watch.service
+# by hand; the sampler itself lives in scratch/px-backup-watch.sh and is copied
+# to /root/upgrade/05-backup-watch.sh on the host.
+[Unit]
+Description=Sample the nightly restic backup progress every 15 minutes
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/upgrade/05-backup-watch.sh

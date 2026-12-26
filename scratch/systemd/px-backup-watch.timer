@@ -1,0 +1,14 @@
+# OnUnitActiveSec rather than OnCalendar: the watchdog samples whatever the
+# backup is doing (running / just finished / overdue) instead of trying to
+# guess when it runs, and the backup itself carries a 20-minute jitter.
+[Unit]
+Description=15-minute backup watchdog sampler
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

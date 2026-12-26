@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# 15-minute backup watchdog (px-backup-watch.timer).
+#   * backup running   -> append progress to monitor.log
+#   * backup just done -> append the verdict to monitor.log
+#   * backup failed    -> BACKUP-FAIL   in alerts.log
+#   * backup hung      -> BACKUP-HUNG   in alerts.log
+#   * backup never ran -> BACKUP-STALE  in alerts.log
+#
+# px-s3-backup.service is a long-running oneshot: while it works its
+# ActiveState is "activating", NOT "active" -- treating only "active" as
+# running made this report a failure for every successful run.
+#
+# The three alerting branches are deliberately independent, because the failure
+# that matters most is the one that produces no log line at all: a nightly run
+# that never starts. The original version only looked at runs that had *ended*
+# within the last 15 minutes, so "timer did not fire" and "run wedged" were both
+# silent. Every alert is deduplicated by a signature file so one incident pages
+# once instead of every 15 minutes for a week.
+LOG=${LOG:-/root/upgrade/monitor.log}
+ALERTS=${ALERTS:-/root/upgrade/alerts.log}
+STATUS=${STATUS:-/root/upgrade/status}
+STATEDIR=${STATEDIR:-/root/upgrade/.watch-state}
+UNIT=${UNIT:-px-s3-backup.service}
+
+# Normal run: starts 23:30 (+/- 20 min jitter), takes ~2.5 h. A 5 h ceiling is
+# therefore ~2x headroom: loud enough to catch a wedge, loose enough to stay
+# quiet while restic verifies 400 snapshots.
+MAX_RUNTIME_SEC=$((5 * 3600))
+# Runs are daily, so 26 h without a success means the last one was skipped.
+STALE_AFTER_SEC=$((26 * 3600))
+
+mkdir -p "$STATEDIR"
+
+epoch_of() {
+  local ts="$1"
+  [ -z "$ts" ] && return 1
+  [ "$ts" = "n/a" ] && return 1
+  date -d "$ts" +%s 2>/dev/null
+}
+
+# alert <signature> <message> -- once per signature.
+alert() {
+  # One local per assignment: bash expands every word of a single `local`
+  # statement before assigning any of them, so referring to $sig in the same
+  # line that defines it silently produced "$STATEDIR/" and the dedupe file was
+  # never written -- which would have re-alerted every 15 minutes forever.
+  local sig="$1"
+  local msg="$2"
+  local f="$STATEDIR/$sig"
+  [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "$sig" ] && return 0
+  echo "$sig" >"$f"
+  echo "$(date -Is) $msg" >>"$ALERTS"
+  echo "$(date -Is) ALERT $msg" >>"$LOG"
+}
+
+status_line() {
+  # one machine-readable line so a human or an agent can check the whole
+  # picture with a single cat.
+  echo "verdict=$1 detail=$2 checked=$(date -Is) last_success=${3:-unknown}" >"$STATUS"
+}
+
+# The most recent *successful* completion, judged from the script's own verdict
+# line rather than the unit's exit code (a zero exit with a failed integrity
+# check must not count as success).
+last_success_epoch() {
+  local line
+  line=$(journalctl -u "$UNIT" --since "-3 days" --no-pager 2>/dev/null \
+         | grep "backup finished successfully" | tail -1)
+  [ -z "$line" ] && return 1
+  epoch_of "$(echo "$line" | awk '{print $1" "$2}')"
+}
+
+now=$(date +%s)
+lse=$(last_success_epoch) || lse=0
+state=$(systemctl show -p ActiveState --value "$UNIT")
+
+case "$state" in
+  active|activating|reloading)
+    done_count=$(journalctl -u "$UNIT" --since "-8 h" --no-pager 2>/dev/null | grep -cE "snapshot [0-9a-f]{8},")
+    current=$(journalctl -u "$UNIT" --since "-30 min" --no-pager 2>/dev/null | grep -oE "guest [0-9]+ \(([a-z0-9-]+)\): streaming" | tail -1)
+    echo "$(date -Is) $state: guests_done=$done_count current=${current:-unknown}" >>"$LOG"
+    started=$(epoch_of "$(systemctl show -p ActiveEnterTimestamp --value "$UNIT")") || started=$now
+    runtime=$(( now - started ))
+    if [ "$runtime" -gt "$MAX_RUNTIME_SEC" ]; then
+      alert "hung-$started" "BACKUP-HUNG unit=$UNIT running=${runtime}s > ${MAX_RUNTIME_SEC}s since $(date -d "@$started" -Is) -- restic may be wedged on a dead S3 endpoint"
+      status_line "HUNG" "runtime=${runtime}s" "$lse"
+    else
+      status_line "RUNNING" "runtime=${runtime}s guests_done=$done_count" "$lse"
+    fi
+    exit 0
+    ;;
+esac
+
+# Not running. Did it end within the last 15 minutes? If so, report the verdict.
+inactive_ts=$(systemctl show -p ExecMainExitTimestamp --value "$UNIT")
+if [ "${inactive_ts:-n/a}" != "n/a" ]; then
+  exit_epoch=$(epoch_of "$inactive_ts") || exit_epoch=0
+  if [ $(( now - exit_epoch )) -le 900 ]; then
+    last_report=$(cat ${WATCHLAST:-/root/upgrade/.watch-last} 2>/dev/null)
+    if [ "$last_report" != "$exit_epoch" ]; then
+      echo "$exit_epoch" >${WATCHLAST:-/root/upgrade/.watch-last}
+      rc=$(systemctl show -p ExecMainStatus --value "$UNIT")
+      outcome=$(journalctl -u "$UNIT" --since "-8 h" --no-pager 2>/dev/null \
+                | grep -E "backup finished successfully|no errors were found|repository: [0-9]|ERROR|error" | tail -6)
+      {
+        echo "=== backup run ended $(date -Is) main_status=$rc"
+        echo "$outcome"
+      } >>"$LOG"
+      # Success needs BOTH a clean exit and the script's own verdict in the log.
+      if [ "$rc" = "0" ] && echo "$outcome" | grep -q "backup finished successfully"; then
+        echo "$(date -Is) backup OK (main_status=0)" >>"$LOG"
+        rm -f "$STATEDIR"/fail-* "$STATEDIR"/hung-* 2>/dev/null
+        status_line "OK" "main_status=$rc" "$exit_epoch"
+      else
+        alert "fail-$exit_epoch" "BACKUP-FAIL unit=$UNIT main_status=$rc -- check before running destructive upgrades"
+        status_line "FAIL" "main_status=$rc" "$lse"
+      fi
+      exit 0
+    fi
+  fi
+fi
+
+# Nothing ended recently: the only question left is whether a run is overdue.
+if [ "$lse" -eq 0 ]; then
+  alert "stale-never" "BACKUP-STALE unit=$UNIT no successful backup found in the last 3 days of journald -- the nightly timer may never have fired"
+  status_line "STALE" "no success in journal window" 0
+elif [ $(( now - lse )) -gt "$STALE_AFTER_SEC" ]; then
+  age_h=$(( (now - lse) / 3600 ))
+  alert "stale-$lse" "BACKUP-STALE unit=$UNIT last success $(date -d "@$lse" -Is) is ${age_h}h old (> $((STALE_AFTER_SEC/3600))h) -- run skipped or timer dead"
+  status_line "STALE" "last success ${age_h}h ago" "$lse"
+else
+  age_h=$(( (now - lse) / 3600 ))
+  status_line "IDLE" "last success ${age_h}h ago" "$lse"
+fi
+exit 0

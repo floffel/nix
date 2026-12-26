@@ -65,6 +65,20 @@ Confirm:
   done
   ```
 
+  Two things make that number smaller than it looks. `df` inside a container
+  reports the headroom of its **own ZFS refquota**, not the pool's, and the
+  quota is what a rebuild has to fit into; and the space held by that volume's
+  snapshots counts against it. Both are fixed from the host, live, without a
+  reboot -- the guest root *is* the dataset, so there is no filesystem to grow:
+
+  ```bash
+  /usr/local/sbin/px-prune-snapshots.sh          # dry run: what history costs
+  pct resize <id> rootfs 16G                     # raise the quota
+  ```
+
+  `ContainerQuotaRunningLow` pages at twenty percent of a container's own
+  volume, so this should arrive as an alert rather than as a failed build.
+
 ### Snapshots
 
 Take a snapshot of **every** container before switching anything. On ZFS this
@@ -80,6 +94,12 @@ done
 
 Keep the snapshots until the upgrade has been verified for a few days. See
 [Rollback](#4-rollback).
+
+They are not free and they are not permanent: a weekly timer
+(`px-snapshot-prune.timer`, see `scratch/px-prune-snapshots.sh`) removes the
+ones older than three weeks. Anything you intend to keep as a rollback point
+for longer than that has to be named for it and moved off this rule, because
+the timer will otherwise drop it.
 
 ## 1. Build only (no downtime)
 
@@ -187,6 +207,15 @@ systemctl is-active container-upgrade-build.service
   rejects API keys. When testing the mail tool, use a real logged-in session,
   not an API key. The tool server itself uses `auth_type: "session"`, so this
   is expected to keep working.
+- **Detached builds inside the container:** the loop above runs
+  `bash -lc` *on the host*, which gives each container a login shell. A
+  `systemd-run` unit **inside** a container gets neither a login shell nor
+  `/etc/profile`, and `NIX_PATH` comes from the profile -- so `nixos-rebuild`
+  dies with `file 'nixpkgs/nixos' was not found in the Nix search path` before
+  it builds anything. Either keep the loop on the host, or export
+  `NIX_PATH` in the unit's script. Do not `. /etc/profile` there to work around
+  it: it touches variables that are unset in a non-interactive shell, which is
+  fatal under `set -u` and kills the script before its own log redirect.
 
 ## 2. Switch
 

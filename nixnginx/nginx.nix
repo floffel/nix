@@ -2,7 +2,27 @@
 { config, pkgs, lib, ... }:
 
 let
-  nginx-auth-ldap = pkgs.stdenv.mkDerivation rec {
+  # kvspb/nginx-auth-ldap is a source-only third-party module. nginx has no
+  # module ABI to link a .so against here: pkgs/servers/http/nginx/generic.nix
+  # copies every entry of `modules` into the build and appends
+  # --add-module=<that path>, so the entry has to *be* the unpacked source tree
+  # (with its `config` descriptor). That is also how every module shipped under
+  # nixpkgs' servers/http/nginx/modules is defined: dontBuild plus
+  # `cp --recursive . $out`.
+  #
+  # The previous definition ran `make` and copied objs/ngx_http_auth_ldap_module.so
+  # into $out. It could never have worked: the pinned tree contains exactly
+  # LICENSE, README.md, config, example.conf and ngx_http_auth_ldap_module.c —
+  # no makefile — so the build log ends with "make: *** No targets specified and
+  # no makefile found" and the derivation has no output (on the container,
+  # `ls /nix/store/*nginx-auth-ldap*` shows only a .drv and a .lock). nginx's
+  # `modules` list is interpolated as the derivation *output*, so nginx cannot be
+  # configured until that output exists: the 26.11 channel bump was the first
+  # thing that actually tried to rebuild nginx and it died in the builder. Why an
+  # earlier nginx build succeeded with this definition in place is not explained
+  # by anything on the box, and `nginx -V` cannot answer it — nixpkgs copies every
+  # module into the build top, so a /nix/var/nix/builds path there is normal.
+  nginx-auth-ldap = pkgs.stdenvNoCC.mkDerivation rec {
     pname = "nginx-auth-ldap";
     version = "241200eac8e4acae74d353291bd27f79e5ca3dc4";
     src = pkgs.fetchFromGitHub {
@@ -11,13 +31,16 @@ let
       rev = version;
       sha256 = "sha256-NE539zZ/OqSEZidgdPlv8rDJ6yvPyi+k4Hm5NNLpAPs=";
     };
-    buildInputs = [ pkgs.openldap ];
-    buildPhase = ''
-      make
-    '';
+    # Nothing is compiled here; the LDAP headers the module needs come from
+    # pkgs.openldap, which is added to *nginx's* buildInputs below.
+    dontConfigure = true;
+    dontBuild = true;
+    dontFixup = true;
     installPhase = ''
-      mkdir -p $out
-      cp objs/ngx_http_auth_ldap_module.so $out/
+      runHook preInstall
+      mkdir -p "$out"
+      cp --recursive --no-preserve=ownership . "$out"
+      runHook postInstall
     '';
     meta = {
       license = [ pkgs.lib.licenses.bsd2 ];

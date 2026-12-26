@@ -411,7 +411,7 @@ groups:
             The nightly job did not run or did not confirm the off-host copy.
             There is no second copy of the shared secrets and LXC configs.
 
-      - alert: HostSecretsVerdictMetricMissing
+      - alert: HostSecretsBackupVerdictMetricMissing
         # Absent means the sampler on the host is older than this rule, which is
         # the same drift that caused the original incident: the host has no
         # checkout of the repository, so nothing but an alert notices when its

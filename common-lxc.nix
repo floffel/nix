@@ -223,6 +223,32 @@
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
 
+  # Open WebUI was the always-on service this list missed, and it paid for the
+  # miss: the module ships Restart=no, so when uvicorn aborted inside glibc
+  # ("malloc(): mismatching next->prev_size", SIGABRT) while chewing on a flood
+  # of POST /api/v1/channels/webhooks/... on 2026-12-22, the unit went to
+  # state=failed and stayed there until a human noticed on 2026-12-25.
+  #
+  # StartLimitIntervalSec alone would not have fixed this: a start rate limit
+  # only matters for a unit that restarts at all, so here both halves are
+  # needed and both have to be mkForce'd past the module's own values.
+  # RestartSec goes from the module's 100 ms to 5 s because this is a
+  # Python/uvicorn process that loads embedding models on boot; a 100 ms retry
+  # loop would spin a core and bury the crash in log noise instead of coming
+  # back at a readable pace.
+  #
+  # The paging half of the same gap is closed in
+  # nixmonitoring/prometheus-alerts.yml (CriticalServiceNotRunning), which did
+  # not list this unit either -- that is why three days of downtime produced
+  # no page.
+  systemd.services.open-webui = lib.mkIf config.services.open-webui.enable {
+    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
+    serviceConfig = {
+      Restart = lib.mkForce "always";
+      RestartSec = lib.mkForce "5s";
+    };
+  };
+
   # CrowdSec's hub updater cannot apply what it downloaded. The module runs
   # crowdsec-update-hub.service as a dynamic user and chains
   # ExecStartPost=systemctl reload crowdsec.service, and reloading a *different*

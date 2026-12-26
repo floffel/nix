@@ -134,7 +134,7 @@ groups:
         # pageable condition.
         expr: >-
           node_systemd_unit_state{job="node",state="inactive",
-          name=~"forgejo.service|postgresql.service|dovecot.service|postfix.service|nginx.service|kanidmd.service"} == 1
+          name=~"forgejo.service|postgresql.service|dovecot.service|postfix.service|nginx.service|kanidmd.service|open-webui.service"} == 1
         for: 5m
         labels:
           severity: critical

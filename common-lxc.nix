@@ -238,18 +238,20 @@ in
   systemd.services.forgejo = lib.mkIf config.services.forgejo.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
-  systemd.services.dovecot = lib.mkIf config.services.dovecot2.enable {
-    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
-  };
+  # dovecot: the start limit alone was not enough. It ships Restart=on-failure,
+  # which does not restart a clean exit, so it is on the full self-heal set now.
+  systemd.services.dovecot = lib.mkIf config.services.dovecot2.enable selfHeal;
   systemd.services.postfix = lib.mkIf config.services.postfix.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
   systemd.services.nginx = lib.mkIf config.services.nginx.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
-  systemd.services.kanidmd = lib.mkIf config.services.kanidm.server.enable {
-    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
-  };
+  # kanidmd is the unit this file most nearly missed: the start limit was
+  # lifted here, but the module ships Restart=no, so a crash or a clean exit
+  # still left the identity provider down with unlimited retries that could
+  # never fire. Every other service's login depends on it.
+  systemd.services.kanidmd = lib.mkIf config.services.kanidm.server.enable selfHeal;
 
   # Open WebUI was the always-on service this list missed, and it paid for the
   # miss: the module ships Restart=no, so when uvicorn aborted inside glibc
@@ -307,6 +309,44 @@ in
     lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
   systemd.services.crowdsec-firewall-bouncer =
     lib.mkIf config.services.crowdsec-firewall-bouncer.enable selfHeal;
+
+  # Second pass, 2026-12-26. The audit above only looked for Restart=no and
+  # missed the larger group: Restart=on-failure. That setting does not restart a
+  # service that exits with status 0, which is precisely how forgejo sat dead
+  # for twelve hours (see the CriticalServiceNotRunning rule), so on-failure is
+  # nearly as bad as no for the failure this fleet actually experiences. The
+  # corrected audit also caught kanidmd still on Restart=no -- the single unit
+  # every other service's login depends on.
+  #
+  # Each gate is the module that owns the unit, so nothing materialises a
+  # phantom unit on a container that does not run it.
+  #
+  # Deliberately NOT included: dbus-broker, systemd-networkd, systemd-oomd and
+  # nix-daemon. Those are supervisor-managed or restart-on-failure by design,
+  # and forcing always on a unit that reports clean exit when it means "I have
+  # nothing to do" produces a hot restart loop.
+  systemd.services.unbound = lib.mkIf (config.services.unbound.enable or false) selfHeal;
+  systemd.services.matrix-synapse =
+    lib.mkIf (config.services.matrix-synapse.enable or false) selfHeal;
+  systemd.services.matrix-authentication-service =
+    lib.mkIf (config.services.matrix-authentication-service.enable or false) selfHeal;
+  systemd.services.coturn = lib.mkIf (config.services.coturn.enable or false) selfHeal;
+  systemd.services.grafana = lib.mkIf (config.services.grafana.enable or false) selfHeal;
+  systemd.services.influxdb2 =
+    lib.mkIf (config.services.influxdb2.enable or false) selfHeal;
+  systemd.services.jupyter = lib.mkIf (config.services.jupyter.enable or false) selfHeal;
+  systemd.services.prosody = lib.mkIf (config.services.prosody.enable or false) selfHeal;
+  # All four paperless units: the consumer, beat and celery workers are as much
+  # an outage as the web UI when they stop -- documents just stop being indexed,
+  # with nothing answering at the edge to notice.
+  systemd.services.paperless-web =
+    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+  systemd.services.paperless-consumer =
+    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+  systemd.services.paperless-scheduler =
+    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+  systemd.services.paperless-task-queue =
+    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
 
   # CrowdSec's hub updater cannot apply what it downloaded. The module runs
   # crowdsec-update-hub.service as a dynamic user and chains

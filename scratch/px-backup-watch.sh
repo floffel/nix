@@ -29,6 +29,34 @@ MAX_RUNTIME_SEC=$((5 * 3600))
 # Runs are daily, so 26 h without a success means the last one was skipped.
 STALE_AFTER_SEC=$((26 * 3600))
 
+# Paging. Pages go through the ntfy bridge on nixmonitoring, which holds the
+# topic -- this script needs no secret of its own.
+#
+# The host IS scraped by Prometheus now (node_exporter on vmbr1, plus the
+# px_backup_* metrics written by px-host-metrics.sh), so this direct page is
+# deliberately redundant: the alerting path it duplicates needs Prometheus,
+# Alertmanager, the bridge and nixmonitoring itself to all be healthy, and
+# 2026-11-26 was exactly a case where the monitoring host sat on the storage
+# that was failing. A watchdog that pages on its own still fires when the
+# monitoring stack is the thing that is broken.
+#
+# A failed notification is logged and never changes the verdict, because a
+# watchdog that dies while reporting is worse than one that only writes files.
+BRIDGE=${BRIDGE:-http://10.20.20.23:9099/}
+
+notify() {
+  # notify <title> <text> <priority> <tags>
+  local title="$1" prio="$3" tags="$4" body out rc
+  # Strip the characters that would break the JSON string rather than pulling
+  # in a JSON encoder for one line of output.
+  body=$(printf '%s' "$2" | tr -d '"\\' | tr '\n\t' '  ' | cut -c1-280)
+  out=$(curl -fsS -m 10 -X POST "$BRIDGE" -H 'Content-Type: application/json' \
+        --data-binary "{\"title\":\"$title\",\"text\":\"$body\",\"priority\":\"$prio\",\"tags\":\"$tags\"}" 2>&1)
+  rc=$?
+  [ "$rc" -ne 0 ] && echo "$(date -Is) notify FAILED bridge=$BRIDGE rc=$rc out=$out" >>"$LOG"
+  return 0
+}
+
 mkdir -p "$STATEDIR"
 
 epoch_of() {
@@ -51,6 +79,7 @@ alert() {
   echo "$sig" >"$f"
   echo "$(date -Is) $msg" >>"$ALERTS"
   echo "$(date -Is) ALERT $msg" >>"$LOG"
+  notify "backup ALERT ($sig)" "$msg" high rotating_light
 }
 
 status_line() {
@@ -111,6 +140,11 @@ if [ "${inactive_ts:-n/a}" != "n/a" ]; then
         echo "$(date -Is) backup OK (main_status=0)" >>"$LOG"
         rm -f "$STATEDIR"/fail-* "$STATEDIR"/hung-* 2>/dev/null
         status_line "OK" "main_status=$rc" "$exit_epoch"
+        # The user asked to be told when the run finishes, not only when it
+        # breaks. One page per run, on the same transition that writes the
+        # verdict, so it cannot repeat within a run.
+        summary=$(echo "$outcome" | grep -E "repository: [0-9]|no errors were found" | tr '\n' ' ')
+        notify "backup OK" "nightly restic finished, main_status=0. ${summary:-no repository summary line found}" default white_check_mark
       else
         alert "fail-$exit_epoch" "BACKUP-FAIL unit=$UNIT main_status=$rc -- check before running destructive upgrades"
         status_line "FAIL" "main_status=$rc" "$lse"

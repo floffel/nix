@@ -1,10 +1,32 @@
-{ config, pkgs, lib, ... }:
+{ config, options, pkgs, lib, ... }:
 
 let
   # Where parsedmarc reads its DMARC/TLS-RPT reports from.  Dovecot stores the
   # IMAP mailbox "Reports" as this hidden Maildir folder.
   reportsMaildir = "/var/vmail/minnecker.com/florian/maildir/.Reports";
   reportsUser = "florian@minnecker.com";
+
+  # nixos-26.11 restructured the CrowdSec module. The config.yaml content moved
+  # wholesale under services.crowdsec.settings.config (a freeform submodule that
+  # is what actually gets rendered to config.yaml), acquisitions became
+  # settings.acquisitions, and localConfig was removed outright.
+  #
+  # The option set is probed rather than the version because the rest of the
+  # fleet is still on 26.05 and this container must stay able to roll its
+  # channel back. `settings` is a submodule, so its sub-options are only
+  # reachable through getSubOptions -- `options...settings ? config` is false on
+  # both channels.
+  crowdsecTyped =
+    let t = options.services.crowdsec.settings.type;
+    in (t ? getSubOptions) && (t.getSubOptions [ ]) ? config;
+
+  # nixos-26.11 dropped services.parsedmarc.provision.elasticsearch (Elasticsearch
+  # provisioning is gone in favour of OpenSearch). We only ever set it to false,
+  # so on the new channel the line is simply not needed. It cannot be kept
+  # "harmlessly": mkRemovedOptionModule still declares the old name, so a
+  # presence test sees it on both channels -- the arrival of `opensearch` is the
+  # only reliable discriminator.
+  parsedmarcHasOpensearch = options.services.parsedmarc.provision ? opensearch;
 
   # parsedmarc config rendered from our own ini (the NixOS module's generated
   # ini + stock unit are unsuitable: they assume a DynamicUser and IMAP.
@@ -1461,7 +1483,10 @@ EOF
   # this CrowdSec version. Fail2ban covers mail auth/HELO/relay abuse, and the
   # separate firewall bouncer still enforces central LAPI decisions. Keep the
   # agent disabled to avoid a permanently failing service and wasted CPU.
-  services.crowdsec = {
+  # recursiveUpdate, not `//`: the two layout branches both contribute keys
+  # under `settings`, and a shallow merge would drop the LAPI credentials from
+  # whichever side came first.
+  services.crowdsec = lib.recursiveUpdate {
     enable = true;
     # Same proxmox-lxc empty-hostname caveat as on nixnginx.
     name = "nixmail";
@@ -1474,16 +1499,47 @@ EOF
       "crowdsecurity/dateparse-enrich"
       "crowdsecurity/whitelists"
     ];
-    settings.general.api.server.enable = false;
-    settings.general.api.server.listen_uri = "127.0.0.1:8080";
-    settings.lapi.credentialsFile = "/var/lib/crowdsec/mail-machine.yaml";
-    settings.general.prometheus.listen_addr = "0.0.0.0";
     # Postfix/Dovecot auth and HELO/relay rejects are handled by fail2ban
     # (the stock CrowdSec Postfix parser does not match journald here). Mail
     # still enforces central LAPI decisions through its firewall bouncer.
     # Postfix HELO/relay/SASL abuse is handled by fail2ban because the stock
     # CrowdSec Postfix parser does not match journald; keep only the working
     # Dovecot acquisition here.
+  } (if crowdsecTyped then {
+    # nixos-26.11: config.yaml content under settings.config, acquisitions as a
+    # first-class option.
+    settings.config.general = {
+      api.server = {
+        enable = false;
+        listen_uri = "127.0.0.1:8080";
+      };
+      prometheus.listen_addr = "0.0.0.0";
+    };
+    # The LAPI machine credentials. settings.lapi.credentialsFile still exists
+    # on 26.11 but only as a deprecated alias whose value is *computed from*
+    # settings.config.api.server.credentials_path, so leaving the old name in
+    # place aborts the evaluation with "cannot find attribute
+    # 'services.crowdsec.settings.lapi.credentialsFile'" rather than doing
+    # nothing -- the alias has to be avoided, not merely tolerated.
+    settings.config.api.server.credentials_path =
+      "/var/lib/crowdsec/mail-machine.yaml";
+    settings.acquisitions = [
+      {
+        source = "journalctl";
+        journalctl_filter = [ "_SYSTEMD_UNIT=dovecot.service" ];
+        labels = { type = "syslog"; };
+      }
+    ];
+  } else {
+    # nixos-26.05 layout, kept so the channel can be rolled back.
+    settings.lapi.credentialsFile = "/var/lib/crowdsec/mail-machine.yaml";
+    settings.general = {
+      api.server = {
+        enable = false;
+        listen_uri = "127.0.0.1:8080";
+      };
+      prometheus.listen_addr = "0.0.0.0";
+    };
     localConfig.acquisitions = [
       {
         source = "journalctl";
@@ -1491,19 +1547,29 @@ EOF
         labels = { type = "syslog"; };
       }
     ];
+  });
 
-    # Never ban the Proxmox host's own public addresses (DNAT/hairpin traffic).
-    localConfig.parsers.s02Enrich = [
-      {
-        name = "local/whitelist-hosts";
-        description = "Whitelist the Proxmox host public addresses";
-        whitelist = {
-          reason = "proxmox host public ip";
-          cidr = [ "178.63.124.242/32" "195.201.13.200/32" ];
-        };
-      }
-    ];
-  };
+  # Never ban the Proxmox host's own public addresses (DNAT/hairpin traffic).
+  #
+  # Installed as a stage file under environment.etc on both channels rather than
+  # through localConfig.parsers. Two reasons, both learned the hard way on
+  # nixnginx (see the comment on the same file there): the module installs
+  # localConfig stage files as tmpfiles `L+` entries whose names embed the
+  # derivation hash and are never pruned, so an edit leaves an orphan that
+  # re-declares the same parser name and CrowdSec then ignores one of the two at
+  # random; and on 26.11 localConfig no longer exists at all.
+  environment.etc."crowdsec/parsers/s02-enrich/99-local-whitelist-hosts.yaml".source =
+    (pkgs.formats.yaml { }).generate "local-whitelist-hosts.yaml" {
+      name = "local/whitelist-hosts";
+      description = "Whitelist the Proxmox host public addresses";
+      # The operator's own addresses are deliberately absent: the household has
+      # a dynamic IPv4 and a renumbered IPv6 prefix, so an allowlist would rot
+      # silently and give false confidence.
+      whitelist = {
+        reason = "proxmox host public ip";
+        cidr = [ "178.63.124.242/32" "195.201.13.200/32" ];
+      };
+    };
 
   services.crowdsec-firewall-bouncer = {
     enable = true;
@@ -1525,9 +1591,29 @@ EOF
     lib.mkForce "crowdsec";
   systemd.services.crowdsec-firewall-bouncer-register.serviceConfig.Group =
     lib.mkForce "crowdsec";
+  # The bouncer registers itself with a raw `cscli` call, which needs
+  # /etc/crowdsec/config.yaml to exist.
+  #
+  # On nixos-26.05 the module never wrote that file, so it is generated here
+  # from settings.general -- the config.yaml body in the old layout.
+  #
+  # On nixos-26.11 the module owns the path: it installs config.yaml as a
+  # tmpfiles symlink to the packaged default and puts settings.config into
+  # config.yaml.local, which CrowdSec merges on top. Pointing this entry at the
+  # same packaged default keeps the two writers in agreement instead of racing
+  # over one path, and the upstream override mechanism still applies.
+  #
+  # The channel choice happens inside a single declaration rather than through
+  # mkIf/optionalAttrs. Naming the sub-option at all makes the attrsOf submodule
+  # demand a value for .source, so a condition that evaluates to false still
+  # aborts with "accessed but has no value defined"; and a module file may not
+  # mix top-level option declarations with `config =`.
   environment.etc."crowdsec/config.yaml".source =
-    (pkgs.formats.yaml { }).generate "crowdsec.yaml"
-      config.services.crowdsec.settings.general;
+    if crowdsecTyped then
+      "${config.services.crowdsec.package}/share/crowdsec/config/config.yaml"
+    else
+      (pkgs.formats.yaml { }).generate "crowdsec.yaml"
+        config.services.crowdsec.settings.general;
 
   # Notes: Ensure DKIM private key remains outside the Nix store at
   # /var/lib/secrets/mail/dkim/minnecker.com.private and is readable by rspamd.
@@ -1559,10 +1645,11 @@ EOF
 
     provision = {
       localMail.enable = false;
-      elasticsearch = false;
       geoIp = false;
       grafana.datasource = false;
       grafana.dashboard = false;
+    } // lib.optionalAttrs (!parsedmarcHasOpensearch) {
+      elasticsearch = false;
     };
 
     # Config is generated from `parsedmarcIni` (top of file) and injected by

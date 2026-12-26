@@ -1,98 +1,32 @@
 # NixOS Server Configuration for the Nginx Reverse Proxy Container (nixnginx)
-{ config, pkgs, lib, ... }:
+{ config, options, pkgs, lib, ... }:
 
-{
-  imports = [
-    ../common-lxc.nix
-    ../hosts.nix
-    ./nginx.nix
-  ];
+let
+  # nixos-26.11 restructured the CrowdSec module: the config.yaml body moved
+  # under services.crowdsec.settings.config, localConfig was removed outright,
+  # acquisitions became settings.acquisitions, and stage rules became
+  # settings.scenarios / settings.profiles. The layout is probed from the option
+  # set instead of the channel version so this container can roll its channel
+  # back. `settings` is a submodule, so only getSubOptions reveals the
+  # difference -- `options...settings ? config` is false on both channels.
+  #
+  # Same probe as nixmail/nixmail.nix; keep the two in sync.
+  crowdsecTyped =
+    let t = options.services.crowdsec.settings.type;
+    in (t ? getSubOptions) && (t.getSubOptions [ ]) ? config;
 
-  # GnuPG for the Roundcube Enigma plugin; rspamc for markasjunk learning.
-  # ipset is operational tooling: the firewall bouncer implements its bans as
-  # ipset entries, and without the CLI there is no way to check whether a
-  # decision actually reached the kernel (`ipset list crowdsec-blacklists-0`).
-  environment.systemPackages = [ pkgs.gnupg pkgs.rspamd pkgs.ipset ];
+  # Machine credentials for the local LAPI. The option name differs per layout
+  # (settings.lapi.credentialsFile vs api.client.credentials_path), the path is
+  # the same file that already holds the registered machine on disk.
+  lapiCredentialsFile = "/var/lib/crowdsec/local-api-credentials";
 
-  # Enigma PGP support in Roundcube.
-  systemd.tmpfiles.rules = [
-    "d /var/lib/roundcube/enigma 0700 nginx nginx -"
-    "d /var/lib/crowdsec/state 0750 crowdsec crowdsec - -"
-    "L+ /var/lib/crowdsec/state/GeoLite2-City.mmdb - - - - ${pkgs.dbip-city-lite}/share/dbip/dbip-city-lite.mmdb"
-    "L+ /var/lib/crowdsec/state/GeoLite2-ASN.mmdb - - - - ${pkgs.dbip-asn-lite}/share/dbip/dbip-asn-lite.mmdb"
-  ];
-  systemd.services.phpfpm-roundcube.path = [ pkgs.gnupg ];
-
-  # Fail2ban — brute-force and scan protection in front of all public vhosts.
-  # CrowdSec: parses nginx access/error logs from journald and blocks the
-  # offending source IP at the firewall. It replaces the former fail2ban
-  # jails and uses the community scenarios for scanners, probes and HTTP
-  # abuse; decisions are shared with every bouncer.
-  services.crowdsec = {
-    enable = true;
-    # proxmox-lxc.nix forces networking.hostName to "" when manageHostName is
-    # false, so the module's hostname default would register an unnamed LAPI
-    # machine (and produce credentials without a login). Pin the name.
-    name = "nixnginx";
-    autoUpdateService = true;
-    hub.collections = [ "crowdsecurity/nginx" ];
-    # The collection install does not enable the base parsers; without these the
-    # journald lines never reach nginx-logs and every line is unparsed.
-    hub.parsers = [
-      "crowdsecurity/syslog-logs"
-      "crowdsecurity/dateparse-enrich"
-      "crowdsecurity/whitelists"
-    ];
-    settings.general.api.server.enable = true;
-    # The local agent/bouncer resolve this wildcard address to loopback; the
-    # firewall below restricts external access to the bouncer hosts.
-    settings.general.api.server.listen_uri = "0.0.0.0:8080";
-    # The NixOS module requires a credentials path when the local LAPI is
-    # enabled; cscli writes the machine credentials there.
-    settings.lapi.credentialsFile = "/var/lib/crowdsec/local-api-credentials";
-    # Expose CrowdSec's Prometheus endpoint on the service LAN for scraping.
-    settings.general.prometheus.listen_addr = "10.20.20.14";
-    localConfig.acquisitions = [
-      {
-        source = "journalctl";
-        journalctl_filter = [ "_SYSTEMD_UNIT=nginx.service" ];
-        labels = { type = "nginx"; };
-      }
-    ];
+  # nginx access/error logs from journald. Everything else about this host
+  # (LAPI, bouncer, hub) is configured once above.
+  nginxAcquisition = {
+    source = "journalctl";
+    journalctl_filter = [ "_SYSTEMD_UNIT=nginx.service" ];
+    labels = { type = "nginx"; };
   };
-
-  # Never ban the Proxmox host's own public addresses. They are static Hetzner
-  # addresses and every DNAT/hairpin connection to a container arrives from one
-  # of them, so banning them would take down the whole host.
-  #
-  # The operator's own addresses are deliberately NOT listed here: the
-  # household gets a dynamic IPv4 and a renumbered IPv6 prefix, so an address
-  # allowlist would rot silently and give false confidence. False positives are
-  # instead handled structurally — the nginx edge limit was loosened (it was
-  # the actual trigger, see nginx.nix), and the two scenarios that fire on
-  # ordinary traffic got higher thresholds or lost their ban below.
-  #
-  # This stage file deliberately lives under environment.etc and NOT under
-  # services.crowdsec.localConfig: the upstream module installs localConfig
-  # stage files as tmpfiles.d `L+` entries whose names embed the derivation
-  # hash, and tmpfiles never prunes them. Editing such a stage file therefore
-  # leaves an orphan that re-declares the same parser name, and CrowdSec then
-  # ignores one of the two at random ("multiple parsers named
-  # local/whitelist-hosts"), silently reverting the change while the freshly
-  # generated file still looks correct. A fixed name is replaced in place.
-  environment.etc."crowdsec/parsers/s02-enrich/99-local-whitelist-hosts.yaml".source =
-    (pkgs.formats.yaml { }).generate "local-whitelist-hosts.yaml" {
-      name = "local/whitelist-hosts";
-      description = "Whitelist the Proxmox host public addresses";
-      whitelist = {
-        reason = "proxmox host public ip";
-        cidr = [
-          # DNAT/hairpin source for every container on this host.
-          "178.63.124.242/32"
-          "195.201.13.200/32"
-        ];
-      };
-    };
 
   # The hub's http-probing scenario bans after 10 distinct 404/403/400 paths
   # within 10 s, for the default 4 h, and its `blackhole: 5m` re-bans
@@ -103,7 +37,7 @@
   # so this is a local replacement with a much higher threshold and no
   # blackhole, the hub copy is stopped from banning further below, and the
   # sentence itself is set by the remediation profiles below.
-  services.crowdsec.localConfig.scenarios = [
+  localScenarios = [
     {
       type = "leaky";
       name = "local/http-probing-relaxed";
@@ -250,18 +184,6 @@
     }
   ];
 
-  # Stop the hub copies of these three scenarios from banning. They are the
-  # ones that fire on legitimate heavy clients:
-  #   * nginx-req-limit-exceeded — nginx answered 429 on its own; the throttle
-  #     IS the mitigation, a firewall ban on top only hits the household.
-  #   * http-probing — replaced by local/http-probing-relaxed above.
-  #   * http-crawl-non_statics — replaced by local/http-crawl-relaxed above,
-  #     and its `blackhole: 1m` re-bans on the next request after the cool-down,
-  #     which is how one browse session turns into a rolling ban.
-  # Filtering happens in the bouncer, so the alerts are still recorded and stay
-  # visible in `cscli alerts list` and Grafana; only the ban is dropped. Every
-  # other scenario (sensitive files, path traversal, CVE probing, brute force,
-  # bad user agents) keeps banning at the hub defaults.
   # How long a ban lasts. Supplying this list replaces the upstream module's
   # default — which is exactly the two catch-all profiles re-declared at the
   # bottom — so forgetting them silently turns remediation off for every
@@ -275,7 +197,7 @@
   # offline for a quarter of the working day. Volume-shaped scenarios therefore
   # get a short cool-down (the offender comes straight back if it is real), and
   # everything that indicates an actual attack keeps 4 h.
-  services.crowdsec.localConfig.profiles = [
+  remediationProfiles = [
     {
       # "this IP made a lot of similar requests" —CLIs, sync clients and
       # crawlers trip these as much as scanners do.
@@ -326,6 +248,165 @@
     }
   ];
 
+in
+
+
+{
+  imports = [
+    ../common-lxc.nix
+    ../hosts.nix
+    ./nginx.nix
+  ];
+
+  # GnuPG for the Roundcube Enigma plugin; rspamc for markasjunk learning.
+  # ipset is operational tooling: the firewall bouncer implements its bans as
+  # ipset entries, and without the CLI there is no way to check whether a
+  # decision actually reached the kernel (`ipset list crowdsec-blacklists-0`).
+  environment.systemPackages = [ pkgs.gnupg pkgs.rspamd pkgs.ipset ];
+
+  # Enigma PGP support in Roundcube.
+  systemd.tmpfiles.rules = [
+    "d /var/lib/roundcube/enigma 0700 nginx nginx -"
+    "d /var/lib/crowdsec/state 0750 crowdsec crowdsec - -"
+    "L+ /var/lib/crowdsec/state/GeoLite2-City.mmdb - - - - ${pkgs.dbip-city-lite}/share/dbip/dbip-city-lite.mmdb"
+    "L+ /var/lib/crowdsec/state/GeoLite2-ASN.mmdb - - - - ${pkgs.dbip-asn-lite}/share/dbip/dbip-asn-lite.mmdb"
+  ];
+  systemd.services.phpfpm-roundcube.path = [ pkgs.gnupg ];
+
+  # Fail2ban — brute-force and scan protection in front of all public vhosts.
+  # CrowdSec: parses nginx access/error logs from journald and blocks the
+  # offending source IP at the firewall. It replaces the former fail2ban
+  # jails and uses the community scenarios for scanners, probes and HTTP
+  # abuse; decisions are shared with every bouncer.
+  # recursiveUpdate, not `//`: both layout branches below contribute keys under
+  # `settings`, and a shallow merge would drop whichever side came first.
+  services.crowdsec = lib.recursiveUpdate {
+    enable = true;
+    # proxmox-lxc.nix forces networking.hostName to "" when manageHostName is
+    # false, so the module's hostname default would register an unnamed LAPI
+    # machine (and produce credentials without a login). Pin the name.
+    name = "nixnginx";
+    autoUpdateService = true;
+    hub.collections = [ "crowdsecurity/nginx" ];
+    # The collection install does not enable the base parsers; without these the
+    # journald lines never reach nginx-logs and every line is unparsed.
+    hub.parsers = [
+      "crowdsecurity/syslog-logs"
+      "crowdsecurity/dateparse-enrich"
+      "crowdsecurity/whitelists"
+    ];
+  } (if crowdsecTyped then {
+    # nixos-26.11. settings.config is the config.yaml body and is a *freeform*
+    # submodule, so it accepts any attribute at all: a wrong key evaluates
+    # cleanly and only fails when `crowdsec -t` runs in ExecStartPre, i.e. after
+    # the switch. Two traps, both paid for on nixmail: `general` is not a key in
+    # config.yaml (it was the old option's name for the body), and machine
+    # credentials belong to api.client, not api.server.
+    #
+    # Validate a change here with `crowdsec -c <merged config> -t` on the
+    # container before rebuilding it. This is the fleet's only LAPI, so a bad
+    # config here does not just disable blocking here, it takes the decision
+    # source away from mail's bouncer too.
+    settings.config = {
+      # The NixOS module requires a credentials path when the local LAPI is
+      # enabled; cscli writes the machine credentials here.
+      api.client.credentials_path = lapiCredentialsFile;
+      api.server = {
+        enable = true;
+        # The local agent/bouncer resolve this wildcard address to loopback; the
+        # firewall below restricts external access to the bouncer hosts.
+        listen_uri = "0.0.0.0:8080";
+      };
+      # Expose CrowdSec's Prometheus endpoint on the service LAN for scraping.
+      prometheus.listen_addr = "10.20.20.14";
+      # nixos-26.11 moved the state directory from /var/lib/crowdsec/state to
+      # /var/lib/crowdsec/data. On this container that move is the one thing
+      # that must not happen quietly: state/ holds the central LAPI database
+      # every other host reports to — `cscli bouncers list` shows
+      # nixmail-bouncer and forgejo-bouncer registered here, so an empty
+      # replacement database would silently un-ban everything and leave those
+      # agents authenticating against nothing — the alert history behind the
+      # Grafana security dashboard, and the GeoIP databases the tmpfiles rules
+      # above install. db_path/hub_dir/index_path/console_path are option
+      # defaults interpolated from data_dir, so pinning this one follows.
+      #
+      # What deliberately did NOT come across: 26.05 wrote
+      # `online_client.pull.{blocklists,community} = true` and `sharing = true`
+      # into config.yaml, and 26.11 does not. That is inert here — CAPI was
+      # never registered on this host (`cscli capi status` reports it as
+      # unconfigured and there is no online_api_credentials.yaml), so those
+      # flags only described willingness to talk to a Central API that does not
+      # exist. If CAPI is ever registered, the equivalent settings are
+      # services.crowdsec.settings.capi plus api.server.online_client.
+      config_paths.data_dir = "/var/lib/crowdsec/state";
+    };
+    settings.acquisitions = [ nginxAcquisition ];
+    settings.scenarios = localScenarios;
+    settings.profiles = remediationProfiles;
+  } else {
+    # nixos-26.05 layout, kept so the channel can be rolled back. Identical
+    # content, taken from the same let bindings, under the old option names.
+    settings.general.api.server = {
+      enable = true;
+      # The local agent/bouncer resolve this wildcard address to loopback; the
+      # firewall below restricts external access to the bouncer hosts.
+      listen_uri = "0.0.0.0:8080";
+    };
+    settings.lapi.credentialsFile = lapiCredentialsFile;
+    # Expose CrowdSec's Prometheus endpoint on the service LAN for scraping.
+    settings.general.prometheus.listen_addr = "10.20.20.14";
+    localConfig.acquisitions = [ nginxAcquisition ];
+    localConfig.scenarios = localScenarios;
+    localConfig.profiles = remediationProfiles;
+  });
+
+  # Never ban the Proxmox host's own public addresses. They are static Hetzner
+  # addresses and every DNAT/hairpin connection to a container arrives from one
+  # of them, so banning them would take down the whole host.
+  #
+  # The operator's own addresses are deliberately NOT listed here: the
+  # household gets a dynamic IPv4 and a renumbered IPv6 prefix, so an address
+  # allowlist would rot silently and give false confidence. False positives are
+  # instead handled structurally — the nginx edge limit was loosened (it was
+  # the actual trigger, see nginx.nix), and the two scenarios that fire on
+  # ordinary traffic got higher thresholds or lost their ban below.
+  #
+  # This stage file deliberately lives under environment.etc and NOT under
+  # services.crowdsec.localConfig: the upstream module installs localConfig
+  # stage files as tmpfiles.d `L+` entries whose names embed the derivation
+  # hash, and tmpfiles never prunes them. Editing such a stage file therefore
+  # leaves an orphan that re-declares the same parser name, and CrowdSec then
+  # ignores one of the two at random ("multiple parsers named
+  # local/whitelist-hosts"), silently reverting the change while the freshly
+  # generated file still looks correct. A fixed name is replaced in place.
+  environment.etc."crowdsec/parsers/s02-enrich/99-local-whitelist-hosts.yaml".source =
+    (pkgs.formats.yaml { }).generate "local-whitelist-hosts.yaml" {
+      name = "local/whitelist-hosts";
+      description = "Whitelist the Proxmox host public addresses";
+      whitelist = {
+        reason = "proxmox host public ip";
+        cidr = [
+          # DNAT/hairpin source for every container on this host.
+          "178.63.124.242/32"
+          "195.201.13.200/32"
+        ];
+      };
+    };
+
+
+  # Stop the hub copies of these three scenarios from banning. They are the
+  # ones that fire on legitimate heavy clients:
+  #   * nginx-req-limit-exceeded — nginx answered 429 on its own; the throttle
+  #     IS the mitigation, a firewall ban on top only hits the household.
+  #   * http-probing — replaced by local/http-probing-relaxed above.
+  #   * http-crawl-non_statics — replaced by local/http-crawl-relaxed above,
+  #     and its `blackhole: 1m` re-bans on the next request after the cool-down,
+  #     which is how one browse session turns into a rolling ban.
+  # Filtering happens in the bouncer, so the alerts are still recorded and stay
+  # visible in `cscli alerts list` and Grafana; only the ban is dropped. Every
+  # other scenario (sensitive files, path traversal, CVE probing, brute force,
+  # bad user agents) keeps banning at the hub defaults.
+
   services.crowdsec-firewall-bouncer.settings.scenarios_not_containing = [
     "crowdsecurity/http-probing"
     "crowdsecurity/nginx-req-limit-exceeded"
@@ -337,10 +418,17 @@
   # agent on the old ruleset — the change looks deployed but is inert.
   systemd.services.crowdsec.restartTriggers = [
     (pkgs.writeText "crowdsec-settings" (builtins.toJSON config.services.crowdsec.settings))
-    (pkgs.writeText "crowdsec-local-config" (builtins.toJSON config.services.crowdsec.localConfig))
     (pkgs.writeText "crowdsec-hub" (builtins.toJSON config.services.crowdsec.hub))
     config.environment.etc."crowdsec/parsers/s02-enrich/99-local-whitelist-hosts.yaml".source
     config.systemd.services.crowdsec-stage-prune.script
+  ]
+  # `localConfig` only exists on 26.05 and naming it at all aborts evaluation on
+  # 26.11, so the extra trigger has to be contributed through lib.optionals
+  # rather than listed. On 26.11 that content lives inside settings.config,
+  # settings.scenarios and settings.profiles, and the first trigger above
+  # already serialises all of them.
+  ++ lib.optionals (!crowdsecTyped) [
+    (pkgs.writeText "crowdsec-local-config" (builtins.toJSON config.services.crowdsec.localConfig))
   ];
   systemd.services.crowdsec-firewall-bouncer.restartTriggers = [
     (pkgs.writeText "crowdsec-bouncer-settings"
@@ -400,9 +488,20 @@
     lib.mkForce "crowdsec";
   # The module's bouncer registration calls the raw cscli binary, which
   # defaults to /etc/crowdsec/config.yaml; expose the generated config there.
+  #
+  # Per channel, inside one declaration: on 26.05 the module never wrote that
+  # file so it is generated here from settings.general, while on 26.11 the
+  # module owns the path (a tmpfiles symlink to the packaged default, with
+  # settings.config merged from config.yaml.local) and pointing this entry at
+  # the same packaged default keeps the two writers in agreement instead of
+  # racing over one path. See nixmail/nixmail.nix for why the choice cannot be
+  # expressed with mkIf/optionalAttrs.
   environment.etc."crowdsec/config.yaml".source =
-    (pkgs.formats.yaml { }).generate "crowdsec.yaml"
-      config.services.crowdsec.settings.general;
+    if crowdsecTyped then
+      "${config.services.crowdsec.package}/share/crowdsec/config/config.yaml"
+    else
+      (pkgs.formats.yaml { }).generate "crowdsec.yaml"
+        config.services.crowdsec.settings.general;
 
   # Export active CrowdSec decisions (IP, reason/scenario, origin and
   # remaining duration) for the Grafana security dashboard.

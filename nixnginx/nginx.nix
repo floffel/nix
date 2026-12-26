@@ -1464,8 +1464,28 @@ in
       dbname = "nextcloud";
       dbuser = "nextcloud";
       dbpassFile = "/var/lib/secrets/postgres/nextcloud/db-password";
-      adminpassFile = "/var/lib/secrets/nginx/nextcloud-admin-password.txt";
-      adminuser = "admin";
+      # adminpassFile and adminuser are gone on nixos-26.11 (the module asserts
+      # that they no longer have any effect). They were already dead here: the
+      # module's nextcloud-setup unit is replaced wholesale below
+      # (serviceConfig.ExecStart = lib.mkForce nextcloud-setup-script), and that
+      # script runs `occ maintenance:install --admin-user admin --admin-pass
+      # "$ADMINPASS"` from the unit's injected adminpass credential. Dropping
+      # the two options therefore changes nothing on either channel — the
+      # password still comes from the same file, just not through the module.
+      # The secret file itself stays where it is, since the credential unit
+      # reads it by path.
+      #
+      # adminuser still has to be mentioned once: on 26.05 the two options are
+      # validated as a pair and adminuser defaults to "admin", so deleting only
+      # adminpassFile trips "if adminpassFile is null, adminuser must be null as
+      # well". Null disables the module's initial-admin creation, which is what
+      # we want anyway given the setup unit is overridden below. On 26.11 it is
+      # a removed option where even a null definition asserts, hence mkIf: for a
+      # plain nullable option a false condition just drops the definition and
+      # lets the default stand. An option-presence probe cannot be used here —
+      # mkRemovedOptionModule still declares the removed name, so
+      # `options...config ? adminuser` is true on both channels.
+      adminuser = lib.mkIf (lib.versionOlder lib.version "26.11") null;
 
       # Primary file storage on the internal Garage S3 bucket
       # (CT 104 -> 192.168.1.132).  User file *content* lives in the bucket
@@ -1599,7 +1619,11 @@ in
   systemd.services.nextcloud-setup = {
     serviceConfig.LoadCredential = [
       "dbpass:${config.services.nextcloud.config.dbpassFile}"
-      "adminpass:${config.services.nextcloud.config.adminpassFile}"
+      # The path is spelled out rather than read back from the option: the
+      # module removed config.adminpassFile on nixos-26.11, and this unit is the
+      # only thing that ever used it (the setup script above reads the
+      # credential, not the module). Keep the two paths in sync by hand.
+      "adminpass:/var/lib/secrets/nginx/nextcloud-admin-password.txt"
     ];
     serviceConfig.ExecStart = lib.mkForce nextcloud-setup-script;
     serviceConfig.TimeoutStopSec = "30s";

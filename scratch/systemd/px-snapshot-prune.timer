@@ -1,0 +1,16 @@
+# Weekly, on Sunday morning. Deliberately after the nightly px-s3-backup run
+# (23:30 +/- jitter, typically done around 02:00) and never in the same window:
+# the prune script refuses to touch a dataset that carries an @vzdump snapshot,
+# but a prune that has to skip half the fleet is a prune that did nothing.
+# Persistent=true catches up a host that was down over Sunday.
+
+[Unit]
+Description=Prune old container snapshots weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 04:15:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

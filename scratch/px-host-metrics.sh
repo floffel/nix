@@ -47,6 +47,19 @@ help() { printf '# HELP %s %s\n# TYPE %s gauge\n' "$1" "$2" "$1" >>"$TMP"; }
 
 : >"$TMP" || exit 1
 
+# Which copy of this script is actually running. The host has no checkout of
+# this repository: everything under /usr/local/sbin is copied there by hand, and
+# that is how the host ran a stale backup script from 2026-11-01 to 2026-12-26
+# while every metric said the job was healthy. Hashing $0 makes "installed !=
+# repository" a question a query can answer; absent() on this series then pages
+# when the installed copy predates the version that reports a hash at all.
+self=$(sha256sum "$0" 2>/dev/null | awk '{print $1}')
+case "${self:-}" in
+  ''|*[!0-9a-f]*) self="unknown" ;;
+esac
+printf '# HELP px_host_metrics_script_info sha256 of the running copy of this script; missing means the installed copy is older than the version that reports itself.\n# TYPE px_host_metrics_script_info gauge\n' >>"$TMP"
+emit "px_host_metrics_script_info{sha256=\"$self\"} 1"
+
 # ------------------------------------------------------------------- backups ---
 # The watchdog (px-backup-watch.sh) writes a single status line:
 #   verdict=<IDLE|OK|FAIL|RUNNING|STALE|HUNG> detail=... checked=<ISO> last_success=<epoch>
@@ -172,6 +185,48 @@ if command -v zpool >/dev/null 2>&1; then
     emit "px_zpool_capacity_percent{pool=\"$name\"} $cap"
     emit "px_zpool_free_bytes{pool=\"$name\"} $free"
   done < <(zpool list -p -P -o name,health,cap,free 2>/dev/null | tail -n +2)
+fi
+
+# ------------------------------------------------- snapshot backlog per volume ---
+# `used` on a container dataset counts the space its snapshots hold, `refer` is
+# what the live filesystem references, so the difference is pure history.  On
+# 2026-12-27 nixforgejo-runner's rootfs reported 132 GiB used against 8.5 GiB
+# referenced: ~124 GiB of the pool was three pre-upgrade snapshots, and nothing
+# measured it.  A guest cannot see this from inside -- df there reports its own
+# refquota headroom -- so the fleet's disk rules can only ever report the
+# symptom (quota filling), never this cause.
+if command -v zfs >/dev/null 2>&1; then
+  printf '# HELP px_snapshot_count Snapshots on a container volume.\n# TYPE px_snapshot_count gauge\n' >>"$TMP"
+  printf '# HELP px_snapshot_history_bytes Space held by snapshots on a container volume (dataset used minus referenced).\n# TYPE px_snapshot_history_bytes gauge\n' >>"$TMP"
+  printf '# HELP px_snapshot_oldest_age_seconds Age of the oldest snapshot on a container volume; 0 when it has none.\n# TYPE px_snapshot_oldest_age_seconds gauge\n' >>"$TMP"
+  while read -r ds; do
+    [ -n "${ds:-}" ] || continue
+    vmid=$(printf '%s' "$ds" | sed -n 's#.*/subvol-\([0-9]\+\)-.*#\1#p')
+    pool=${ds%%/*}
+    read -r used refer < <(zfs list -H -p -o used,refer "$ds" 2>/dev/null)
+    case "${used:-}" in ''|*[!0-9]*) continue ;; esac
+    case "${refer:-}" in ''|*[!0-9]*) refer=0 ;; esac
+    history=$(( used - refer ))
+    [ "$history" -lt 0 ] && history=0
+
+    count=0
+    oldest=0
+    while read -r snap; do
+      [ -n "${snap:-}" ] || continue
+      count=$(( count + 1 ))
+      e=$(zfs get -p -H -o value creation "$snap" 2>/dev/null | tr -cd '0-9')
+      [ -n "$e" ] || continue
+      if [ "$oldest" -eq 0 ] || [ "$e" -lt "$oldest" ]; then oldest=$e; fi
+    done < <(zfs list -H -o name -t snapshot -d 1 "$ds" 2>/dev/null)
+    age=0
+    [ "$oldest" -gt 0 ] && age=$(( NOW - oldest ))
+    [ "$age" -lt 0 ] && age=0
+
+    emit "px_snapshot_count{dataset=\"$ds\",vmid=\"$vmid\",pool=\"$pool\"} $count"
+    emit "px_snapshot_history_bytes{dataset=\"$ds\",vmid=\"$vmid\",pool=\"$pool\"} $history"
+    emit "px_snapshot_oldest_age_seconds{dataset=\"$ds\",vmid=\"$vmid\",pool=\"$pool\"} $age"
+  done < <(zfs list -H -o name -t filesystem,volume 2>/dev/null \
+    | grep -E '/subvol-[0-9]+-(disk|mp)-[0-9]+$')
 fi
 
 # --------------------------------------------------------------- pmxcfs/other ---

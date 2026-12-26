@@ -1,0 +1,151 @@
+#!/bin/bash
+#
+# Prune the hand-made snapshots on the Proxmox host's container volumes.
+#
+# Why this exists: every upgrade, storage move and experiment left a
+# `pct snapshot` behind and nothing ever removed one.  Measured on 2026-12-27:
+# subvol-108-disk-0 reported 132 GiB used against 8.5 GiB referenced, i.e.
+# ~124 GiB of the pool belonged to three snapshots, two of them five and ten
+# weeks old.  Nothing measured it, so the pool looked 36% used while one
+# container's own quota was full of history, and the guests on the "zfs" pool
+# were being told to grow their volumes when the real number was hidden in a
+# snapshot chain.
+#
+# Policy (every guard is load-bearing):
+#   * destroy snapshots older than KEEP_DAYS (default 21);
+#   * never destroy @vzdump -- that snapshot belongs to a backup.  Removing it
+#     while vzdump streams from it truncates the archive being written;
+#   * never destroy the NEWEST snapshot of a dataset, however old, so every
+#     guest always keeps one local rollback point;
+#   * skip a dataset that has an @vzdump snapshot at all right now, because
+#     that means the nightly run is working through it at this moment.
+#   * and with --run, refuse to start at all while the backup watchdog reports
+#     verdict=RUNNING.  Destroying an old snapshot cannot disturb a backup that
+#     reads a newer one, but a prune that overlaps the nightly run is a prune
+#     whose numbers nobody can trust, and it is not worth the argument.
+#     STATUS=/root/upgrade/status KEEP_RUNNING=0 overrides it deliberately.
+#
+# This is not the only copy of anything: px-s3-backup.sh streams every guest
+# into the Garage bucket nightly, and the age floor keeps a local margin on top
+# of that.  Run it as a dry run first; it prints every destroy before it does it.
+#
+# Usage:
+#   px-prune-snapshots.sh                  dry run (default, destroys nothing)
+#   px-prune-snapshots.sh --run            destroy what the policy allows
+#   px-prune-snapshots.sh --keep-days 30 --run
+#
+# Exit: 0 when the pass completed (including "nothing to do"); 1 if zfs is
+# missing, a snapshot could not be read, or a destroy failed.
+
+set -uo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+KEEP_DAYS=21
+RUN=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --run) RUN=1; shift ;;
+    --dry-run) RUN=0; shift ;;
+    --keep-days) KEEP_DAYS=${2:-}; shift 2 ;;
+    -h|--help) sed -n '2,/^# Exit/p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1 (see --help)" >&2; exit 1 ;;
+  esac
+done
+
+case "$KEEP_DAYS" in ''|*[!0-9]*) echo "ERROR: --keep-days needs a number" >&2; exit 1 ;; esac
+command -v zfs >/dev/null 2>&1 || { echo "ERROR: zfs not in PATH (run this on the host)" >&2; exit 1; }
+
+NOW=$(date +%s)
+CUTOFF=$(( NOW - KEEP_DAYS * 86400 ))
+FAILED=0
+TOTAL_REPORTED=0
+
+STATUS=${STATUS:-/root/upgrade/status}
+KEEP_RUNNING=${KEEP_RUNNING:-1}
+
+if [ "$RUN" = 1 ] && [ "$KEEP_RUNNING" = 1 ] && [ -r "$STATUS" ]; then
+  if grep -q 'verdict=RUNNING' "$STATUS" 2>/dev/null; then
+    echo "REFUSING to prune: the nightly backup is running ($(cat "$STATUS"))"
+    echo "Try again when it finishes, or override with KEEP_RUNNING=0."
+    exit 1
+  fi
+fi
+
+echo "px-prune-snapshots: $(date -Is) keep_days=$KEEP_DAYS mode=$( [ "$RUN" = 1 ] && echo RUN || echo DRY-RUN )"
+
+# Container rootfs and mount-point volumes only.  vm-* datasets are qemu disks
+# (their snapshots are managed by whoever took them) and anything else on these
+# pools is not a container root we created a pre-upgrade snapshot of.
+DATASETS=$(zfs list -H -o name -t filesystem,volume 2>/dev/null \
+  | grep -E '/subvol-[0-9]+-(disk|mp)-[0-9]+$' | sort)
+[ -n "$DATASETS" ] || { echo "ERROR: no subvol-*-disk-* datasets found" >&2; exit 1; }
+
+for ds in $DATASETS; do
+  # name + creation epoch, oldest first.  -p makes `creation` a number; without
+  # it zfs prints "Fri Oct 22 23:17 2026" and there is nothing to compare.
+  list=$(zfs list -H -o name -t snapshot -d 1 "$ds" 2>/dev/null | while read -r s; do
+    e=$(zfs get -p -H -o value creation "$s" 2>/dev/null | tr -cd '0-9')
+    [ -n "$e" ] && printf '%s %s\n' "$s" "$e"
+  done | sort -k2 -n)
+  [ -n "$list" ] || continue
+
+  if printf '%s\n' "$list" | grep -q '@vzdump$'; then
+    echo "SKIP $ds: has an @vzdump snapshot (a backup is running on it)"
+    continue
+  fi
+
+  newest=$(printf '%s\n' "$list" | tail -1 | awk '{print $1}')
+  count=$(printf '%s\n' "$list" | wc -l | tr -d ' ')
+  before=$(zfs list -H -o used,avail "$ds")
+  freed=0
+  kept=0
+
+  while read -r snap epoch; do
+    [ -n "${snap:-}" ] || continue
+    case "$snap" in
+      *@vzdump) kept=$(( kept + 1 )); continue ;;
+    esac
+    if [ "$snap" = "$newest" ]; then
+      kept=$(( kept + 1 ))
+      continue
+    fi
+    if [ "$epoch" -ge "$CUTOFF" ]; then
+      kept=$(( kept + 1 ))
+      continue
+    fi
+    # -p, not the default human-readable columns: piping "75.7G" through
+    # `tr -cd 0-9` silently turns a 75 GiB snapshot into "757 bytes", which
+    # made a whole dry run report a reclaim three orders of magnitude wrong.
+    bytes=$(zfs list -H -p -o used "$snap" 2>/dev/null | tr -cd '0-9')
+    if [ "$RUN" = 1 ]; then
+      if zfs destroy "$snap"; then
+        echo "DESTROYED $snap (age $(( (NOW - epoch) / 86400 ))d, reported ${bytes:-0} bytes)"
+      else
+        echo "FAILED to destroy $snap" >&2
+        FAILED=$(( FAILED + 1 ))
+        continue
+      fi
+    else
+      echo "WOULD DESTROY $snap (age $(( (NOW - epoch) / 86400 ))d, reported ${bytes:-0} bytes)"
+    fi
+    freed=$(( freed + ${bytes:-0} ))
+  done <<< "$list"
+
+  TOTAL_REPORTED=$(( TOTAL_REPORTED + freed ))
+  printf '%s: %s snapshot(s), %s kept, %s bytes reported destroyed\n' \
+    "$ds" "$count" "$kept" "$freed"
+  printf '    used/avail before: %s\n    used/avail after:  %s\n' \
+    "$before" "$(zfs list -H -o used,avail "$ds")"
+done
+
+echo "pool free now:"
+zpool list -o name,size,free,cap 2>/dev/null | sed 's/^/    /'
+echo "px-prune-snapshots: done $(date -Is), reported reclaim this pass $TOTAL_REPORTED bytes$( [ "$RUN" = 1 ] || echo ' (dry run, nothing destroyed)' )"
+if [ "$TOTAL_REPORTED" -gt 0 ] && [ "$RUN" != 1 ]; then
+  echo "note: the number above is the sum of each snapshot's own 'used'.  The"
+  echo "      pool frees less: a snapshot's exclusive share shrinks once later"
+  echo "      snapshots exist, and destroying an old one can free almost nothing."
+fi
+[ "$FAILED" -eq 0 ] || exit 1
+exit 0

@@ -1,0 +1,17 @@
+# Weekly prune of the hand-made container snapshots. Installed by hand as
+# /etc/systemd/system/px-snapshot-prune.service; the logic lives in
+# scratch/px-prune-snapshots.sh, copied to /usr/local/sbin/px-prune-snapshots.sh.
+#
+# Root because zfs destroy needs it. The script is dry-run by default, so this
+# unit is the only place that passes --run, and its journal is the record of
+# what was destroyed.
+
+[Unit]
+Description=Prune old pre-upgrade snapshots from the container volumes
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/sbin/px-prune-snapshots.sh --run
+# Snapshot removal is never urgent; do not compete with the guests for the pool.
+IOSchedulingClass=idle
+Nice=10

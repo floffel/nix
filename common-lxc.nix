@@ -1,5 +1,5 @@
 # Common settings for Proxmox LXC containers
-{ config, pkgs, lib, modulesPath, ... }:
+{ config, options, pkgs, lib, modulesPath, ... }:
 
 let
   # What "self-healing" means for a unit here, kept in one place: come back
@@ -94,9 +94,19 @@ in
   services.fstrim.enable = false; # Let Proxmox host handle fstrim
 
   # Limit systemd journal log sizes to prevent disk exhaustion in LXC
-  services.journald.extraConfig = ''
-    SystemMaxUse=500M
-  '';
+  #
+  # The option moved: nixos-26.05 has services.journald.extraConfig and
+  # nixos-26.11 removed it in favour of the structured settings (verified by
+  # evaluating options.services.journald.?settings against both branches).
+  # Because every container carries its own nix channel, the fleet can be
+  # migrated one guest at a time, so this file has to build on both. Testing
+  # `options` rather than lib.version keeps it correct on either channel and
+  # removes itself once the whole fleet is on 26.11 -- defining the missing
+  # option at all is an evaluation error, so this cannot be a plain mkIf.
+  services.journald =
+    if options.services.journald ? settings
+    then { settings.Journal.SystemMaxUse = "500M"; }
+    else { extraConfig = "SystemMaxUse=500M"; };
 
   # 1. Enable Prometheus Node Exporter globally for system metrics scraping
   services.prometheus.exporters.node = {

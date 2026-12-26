@@ -247,11 +247,19 @@ in
   systemd.services.nginx = lib.mkIf config.services.nginx.enable {
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
-  # kanidmd is the unit this file most nearly missed: the start limit was
+  # kanidmd was the unit this file most nearly missed: the start limit was
   # lifted here, but the module ships Restart=no, so a crash or a clean exit
   # still left the identity provider down with unlimited retries that could
   # never fire. Every other service's login depends on it.
-  systemd.services.kanidmd = lib.mkIf config.services.kanidm.server.enable selfHeal;
+  #
+  # The unit is called kanidm.service on nixos-26.11 and kanidmd.service on
+  # 26.05. Naming the wrong one is not a silent no-op: an override here
+  # declares the unit, so it manufactures a phantom service that has no
+  # ExecStart -- verified on nixidm, where the kanidmd override left the real
+  # kanidm.service on Restart=no and added an empty kanidmd.service alongside
+  # it. 26.11 is the target channel for this container, so the new name is used
+  # and the old one is dropped rather than kept "for compatibility".
+  systemd.services.kanidm = lib.mkIf config.services.kanidm.server.enable selfHeal;
 
   # Open WebUI was the always-on service this list missed, and it paid for the
   # miss: the module ships Restart=no, so when uvicorn aborted inside glibc
@@ -329,7 +337,10 @@ in
   systemd.services.matrix-synapse =
     lib.mkIf (config.services.matrix-synapse.enable or false) selfHeal;
   systemd.services.matrix-authentication-service =
-    lib.mkIf (config.services.matrix-authentication-service.enable or false) selfHeal;
+    # Gated on synapse, not on matrix-authentication-service: the MAS module has
+    # no .enable at that path, so the gate evaluated false and the override did
+    # nothing. The two units only ever coexist on nixmatrix.
+    lib.mkIf (config.services.matrix-synapse.enable or false) selfHeal;
   systemd.services.coturn = lib.mkIf (config.services.coturn.enable or false) selfHeal;
   systemd.services.grafana = lib.mkIf (config.services.grafana.enable or false) selfHeal;
   systemd.services.influxdb2 =
@@ -339,14 +350,20 @@ in
   # All four paperless units: the consumer, beat and celery workers are as much
   # an outage as the web UI when they stop -- documents just stop being indexed,
   # with nothing answering at the edge to notice.
+  #
+  # Gated on the paperless redis instance rather than on services.paperless
+  # .server.enable, for the same reason redis-paperless is: on this fleet that
+  # option evaluates false even though paperless is running, so gating on it
+  # silently did nothing (verified: all four units stayed on Restart=no after
+  # the first attempt).
   systemd.services.paperless-web =
-    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+    lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
   systemd.services.paperless-consumer =
-    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+    lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
   systemd.services.paperless-scheduler =
-    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+    lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
   systemd.services.paperless-task-queue =
-    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+    lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
 
   # CrowdSec's hub updater cannot apply what it downloaded. The module runs
   # crowdsec-update-hub.service as a dynamic user and chains

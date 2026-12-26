@@ -177,6 +177,11 @@
       ExecStart = "${pkgs.python3}/bin/python3 ${./ntfy-bridge.py}";
       # Read by systemd as root before privileges are dropped.
       EnvironmentFile = "/var/lib/secrets/alertmanager/ntfy.env";
+      # Open to the service LAN (not loopback) so the Proxmox host's backup
+      # watchdog can page through this bridge. See the header comment in
+      # ntfy-bridge.py for why that is a safe trade: the bridge can publish to
+      # your topic but exposes no secret and reads nothing.
+      Environment = [ "NTFY_BRIDGE_BIND=0.0.0.0" ];
       DynamicUser = true;
       Restart = "always";
       RestartSec = "10s";

@@ -6,10 +6,24 @@ raw JSON, so the Slack shim only moves the unreadability around). This bridge
 takes Alertmanager's webhook payload and publishes one short plain-text
 message with ntfy's Title/Priority/Tags headers.
 
-Standard library only. Listens on loopback. The topic arrives through
-EnvironmentFile, which systemd reads as root before dropping privileges, so
-the topic never appears in the world-readable Nix store and the dynamic
-service user never needs to read the secret file itself.
+Standard library only. The topic arrives through EnvironmentFile, which systemd
+reads as root before dropping privileges, so the topic never appears in the
+world-readable Nix store and the dynamic service user never needs to read the
+secret file itself.
+
+Bind address is NTFY_BRIDGE_BIND (default loopback, which is all Alertmanager
+needs). It is opened to the service LAN so the Proxmox host can page through
+it: the nightly restic backup runs there, the host runs no node_exporter and is
+not scraped, so without this path a BACKUP-FAIL is a line in a file on a
+machine nothing monitors. That exposure lets anything on the service LAN *send*
+a notification to your own topic -- it cannot read the topic or the alerts, so
+the worst case is spam, not disclosure.
+
+Two payload shapes are accepted: an Alertmanager webhook (summarised by
+render()), and a direct {"text": ..., "title": ..., "priority": ..., "tags":
+...} for callers that already know what they want said, such as the backup
+watchdog. The direct shape exists so the host does not have to forge an
+Alertmanager incident body.
 """
 
 import json
@@ -24,6 +38,7 @@ SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 # gossip cluster, so taking 9094 makes alertmanager fail to start with
 # "bind: address already in use" (that is how this was first caught).
 PORT = int(os.environ.get("NTFY_BRIDGE_PORT", "9099"))
+BIND = os.environ.get("NTFY_BRIDGE_BIND", "127.0.0.1")
 MAX_ALERTS = 6
 BODY_LIMIT = 300
 
@@ -94,7 +109,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         try:
-            title, body, priority, tags = render(json.loads(self.rfile.read(length).decode("utf-8")))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception as exc:
+            print("bad webhook payload: %s" % exc, file=sys.stderr, flush=True)
+            return self.reply(400)
+        try:
+            if payload.get("text"):
+                title = str(payload.get("title") or "nix")[:120]
+                body = str(payload["text"])[:BODY_LIMIT]
+                priority = str(payload.get("priority") or "").strip() or None
+                tags = str(payload.get("tags") or "information_source")
+            else:
+                title, body, priority, tags = render(payload)
         except Exception as exc:
             print("bad webhook payload: %s" % exc, file=sys.stderr, flush=True)
             return self.reply(400)
@@ -120,7 +146,7 @@ def main():
     if not TOPIC:
         print("NTFY_TOPIC is not set; refusing to start", file=sys.stderr)
         return 1
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
     return 0
 
 

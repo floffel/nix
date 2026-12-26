@@ -1,5 +1,5 @@
 # NixOS Service Configuration for ACME (Let's Encrypt) DNS-01 Challenge on NSD
-{ config, pkgs, lib, ... }:
+{ config, options, pkgs, lib, ... }:
 
 let
   # The real hook script that runs as root
@@ -109,6 +109,49 @@ let
     export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH
     exec ${dnsHookReal} "$@"
   '';
+
+  # lego's own DNS propagation check is skipped here on purpose: the hook above
+  # writes the record straight into our own nsd and then sleeps 30 s, so the
+  # check would only add a slower second query path against resolvers that may
+  # not even hold this zone, and a transient failure there aborts an issuance
+  # that had already succeeded.
+  #
+  # nixos-26.11 split the single dnsPropagationCheck into
+  # dnsAuthoritativePropagationCheck and dnsRecursivePropagationCheck and removed
+  # the old name, so no one spelling covers both channels. Testing which option
+  # exists instead of the version keeps this correct on either one and drops the
+  # 26.05 branch on its own once nixnsd moves; defining the old name on 26.11 is
+  # an evaluation error, not a warning. Disabling the umbrella option had always
+  # meant disabling both halves, so behaviour is unchanged either way.
+  #
+  # Two traps here, both of which pick the wrong branch silently if you get
+  # them wrong. defaults is backed by a submodule, so its sub-options are not
+  # reachable with `options.security.acme.defaults ? name` -- that is false on
+  # both channels -- and must be read through the submodule's own option set.
+  # And a mkRemovedOptionModule still DECLARES the old name, as a placeholder
+  # that only throws when it is defined, so on 26.11 both the old and the new
+  # names are present: the new ones have to be tested first or the check keeps
+  # selecting the option that was removed.
+  defaultsSub =
+    let t = options.security.acme.defaults.type;
+    in if t ? getSubOptions then t.getSubOptions [ ] else { };
+  propagationOpts =
+    if defaultsSub ? dnsAuthoritativePropagationCheck
+    then {
+      dnsAuthoritativePropagationCheck = false;
+      dnsRecursivePropagationCheck = false;
+    }
+    else if defaultsSub ? dnsPropagationCheck
+    then { dnsPropagationCheck = false; }
+    # Deliberately loud. Falling through to "set nothing" would re-enable a
+    # propagation check that has been off here for years, and a silently
+    # changed certificate-renewal behaviour is worse than a failed build.
+    else builtins.throw ''
+      nixnsd/acme.nix: neither dnsPropagationCheck nor
+      dnsAuthoritativePropagationCheck is declared by security.acme.defaults on
+      this nixpkgs. Find the current name and extend this check; do not let it
+      fall through, that would silently re-enable the propagation check.
+    '';
 in
 {
   # 1. Enable ACME configurations for wildcards
@@ -118,11 +161,11 @@ in
     defaults = {
       email = "admin@minnecker.com";
       dnsProvider = "exec";
-      dnsPropagationCheck = false;
+      # propagation checks: set conditionally above, see the comment there
       environmentFile = pkgs.writeText "acme-env" ''
         EXEC_PATH=${dnsHookWrapper}
       '';
-    };
+    } // propagationOpts;
     certs = {
       "minnecker.com" = {
         domain = "minnecker.com";

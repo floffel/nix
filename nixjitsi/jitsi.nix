@@ -1,10 +1,33 @@
 # NixOS Service Configuration for Jitsi Meet
 { config, pkgs, lib, ... }:
 
+let
+  # Both jitsi-meet and its dependency olm carry meta.knownVulnerabilities on
+  # every channel we use, so this container cannot build without accepting them.
+  # The advisory is the libolm deprecation (CVE-2024-45191/45192/45193):
+  # side-channel issues in a crypto library that upstream disclaims as secure
+  # and will not maintain. nixpkgs ships no newer jitsi-meet and no olm
+  # replacement, so the only options are to accept it, stay on 26.05 forever,
+  # or retire meet.minnecker.com. Accepted deliberately on 2026-12-26, because
+  # the advisory states network exploitation is not known to be practical and
+  # we do not rely on Jitsi's end-to-end-encrypted chat panel. Revisit if that
+  # changes or if an olm replacement lands in nixpkgs.
+  #
+  # The entries are derived from the packages instead of spelled out, because
+  # permittedInsecurePackages matches on the literal string "pname-version" and
+  # a stale entry stops matching silently: 26.05 ships jitsi-meet 1.0.8792 and
+  # 26.11 ships 1.0.9365, so the hardcoded name that let this container build
+  # for months became a build failure the moment the channel moved -- which
+  # looks like jitsi being broken rather than like a policy decision that has to
+  # be re-made. Note jitsi-meet is flagged in its own right, not only via olm,
+  # so accepting olm alone is not enough.
+  acceptedInsecure = builtins.filter (x: x != null) (map
+    (p: if p == null || p.pname == null || p.version == null then null
+        else "${p.pname}-${p.version}")
+    [ (pkgs.jitsi-meet or null) (pkgs.olm or null) ]);
+in
 {
-  nixpkgs.config.permittedInsecurePackages = [
-    "jitsi-meet-1.0.8792"
-  ];
+  nixpkgs.config.permittedInsecurePackages = acceptedInsecure;
 
   # The logrotate-checkconf.service runs as root without capabilities and fails
   # inside this unprivileged LXC: its `su nginx nginx` switch cannot traverse

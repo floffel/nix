@@ -469,6 +469,27 @@ in
         forceSSL = true;
         sslCertificate = "/var/lib/secrets/ssl/minnecker.com/fullchain.pem";
         sslCertificateKey = "/var/lib/secrets/ssl/minnecker.com/key.pem";
+        # Local password login is switched off in the app (ENABLE_LOGIN_FORM
+        # and ENABLE_SIGNUP are False; Kanidm OIDC is the only auth path and its
+        # routes are /oauth/oidc/callback and
+        # /api/v1/auths/oauth/{provider}/token/exchange -- not these two), but
+        # open-webui still mounts the endpoints and answers them. The access log
+        # holds 18,114 POST /api/v1/auths/signin attempts, every one answered
+        # 400, and each cost a bcrypt round inside the app before being
+        # refused -- the authenticate_user lines prove the hash really ran.
+        #
+        # Refusing at the edge removes that work and the log noise, and makes
+        # the attempts bannable: open-webui's own 400 matched no CrowdSec auth
+        # scenario (they key on 401/403), which is why 18k failed logins
+        # produced zero bans, while a 403 here is picked up by
+        # LePresidente/http-generic-403-bf and enforced by the firewall bouncer.
+        # Nobody at home uses this endpoint, so there is no self-ban risk.
+        locations."= /api/v1/auths/signin" = {
+          return = "403";
+        };
+        locations."= /api/v1/auths/signup" = {
+          return = "403";
+        };
         locations."/" = {
           proxyPass = "http://openwebui";
           proxyWebsockets = true;

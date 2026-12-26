@@ -1,6 +1,24 @@
 # Common settings for Proxmox LXC containers
 { config, pkgs, lib, modulesPath, ... }:
 
+let
+  # What "self-healing" means for a unit here, kept in one place: come back
+  # forever (no start-rate limit) at a pace that neither spins a core nor buries
+  # the cause in log noise. Both halves are required -- a rate limit is
+  # meaningless for a unit that never restarts, and Restart= is meaningless once
+  # the rate limit has parked the unit in state=failed.
+  #
+  # mkForce per option: several modules ship their own values (the postgres
+  # module sets StartLimitIntervalSec=605, open-webui ships Restart=no) and a
+  # plain assignment can lose to them.
+  selfHeal = {
+    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
+    serviceConfig = {
+      Restart = lib.mkForce "always";
+      RestartSec = lib.mkForce "5s";
+    };
+  };
+in
 {
   imports = [
     (modulesPath + "/virtualisation/proxmox-lxc.nix")
@@ -241,13 +259,39 @@
   # nixmonitoring/prometheus-alerts.yml (CriticalServiceNotRunning), which did
   # not list this unit either -- that is why three days of downtime produced
   # no page.
-  systemd.services.open-webui = lib.mkIf config.services.open-webui.enable {
-    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
-    serviceConfig = {
-      Restart = lib.mkForce "always";
-      RestartSec = lib.mkForce "5s";
-    };
-  };
+  systemd.services.open-webui = lib.mkIf config.services.open-webui.enable selfHeal;
+
+  # The rest of the units that were still running with Restart=no, found by
+  # auditing every active unit on every container on 2026-12-26 instead of
+  # waiting for the next one to fall over. Gated on the module that owns each
+  # unit, so none of them materialises a phantom unit elsewhere.
+  #
+  # crowdsec-firewall-bouncer is the one worth reading twice: it is the only
+  # enforcement point this fleet has (there is no nginx bouncer here, and the
+  # firewall bouncer deliberately ignores the twitchy hub scenarios), so a crash
+  # turns blocking off silently -- LAPI keeps issuing bans, the dashboards keep
+  # counting them, and nothing is actually dropped. Same for the three redis
+  # instances, whose absence takes Nextcloud, Paperless and rspamd with them.
+  #
+  # The `or false` on each gate is load-bearing: services.redis.servers is an
+  # attrset of submodules, so reading .nextcloud.enable on a container that
+  # declares no such server is an "attribute missing" evaluation error rather
+  # than false -- which took out every container on the first attempt.
+  #
+  # jitsi-videobridge gates both Jitsi units: jicofo has no option of its own to
+  # gate on, and both units exist only on the container that enables the bridge.
+  systemd.services.wiki-js = lib.mkIf config.services.wiki-js.enable selfHeal;
+  systemd.services.jicofo = lib.mkIf config.services.jitsi-videobridge.enable selfHeal;
+  systemd.services.jitsi-videobridge2 =
+    lib.mkIf config.services.jitsi-videobridge.enable selfHeal;
+  systemd.services.redis-nextcloud =
+    lib.mkIf (config.services.redis.servers.nextcloud.enable or false) selfHeal;
+  systemd.services.redis-rspamd =
+    lib.mkIf (config.services.redis.servers.rspamd.enable or false) selfHeal;
+  systemd.services.redis-paperless =
+    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+  systemd.services.crowdsec-firewall-bouncer =
+    lib.mkIf config.services.crowdsec-firewall-bouncer.enable selfHeal;
 
   # CrowdSec's hub updater cannot apply what it downloaded. The module runs
   # crowdsec-update-hub.service as a dynamic user and chains

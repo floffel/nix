@@ -58,6 +58,13 @@ in
       OAUTH_PROVIDER_NAME = "Kanidm SSO";
       ENABLE_OAUTH_SIGNUP = "True";
       OAUTH_AUTO_REDIRECT = "True";
+      # The module default is '*', and the app warns about it on every start
+      # ("CORS_ALLOW_ORIGIN IS SET TO '*' - NOT RECOMMENDED FOR PRODUCTION
+      # DEPLOYMENTS"). This instance is internet-facing and its session cookie
+      # travels with credentialed cross-origin requests, so any page the family
+      # visited could have called the API as them. Pin it to the app's own
+      # origin (WEBUI_URL below).
+      CORS_ALLOW_ORIGIN = "https://ai.minnecker.com";
       ENABLE_SIGNUP = "False"; # Disables open public registration for security hardening
       ENABLE_LOGIN_FORM = "False"; # Hide local username/password login — Kanidm SSO is the only auth path
 
@@ -154,6 +161,40 @@ in
       chown root:root "$f"
       chmod 644 "$f"
     '';
+  };
+
+  # Core dumps land in the unit's state directory. NixOS leaves
+  # kernel.core_pattern at the plain "core" default and that sysctl is not
+  # namespaced, so a container cannot route dumps into systemd-coredump the way
+  # a host can -- doing that would mean changing the Proxmox host kernel for
+  # every guest. The Dec 22 crash therefore wrote core.849209 next to the
+  # database: 5.7 GB apparent size, 260 MB actually on disk because it is
+  # sparse.
+  #
+  # Those dumps are worth keeping -- that file is the only surviving evidence of
+  # what the Dec 22 probe did to the process -- but open-webui now restarts
+  # itself with no start limit, so a crash loop would add ~260 MB per crash.
+  # Keep the two newest: enough to compare crashes, bounded so it cannot fill
+  # the subvolume.
+  systemd.services.open-webui-core-prune = {
+    description = "Keep only the two newest Open WebUI core dumps";
+    serviceConfig.Type = "oneshot";
+    path = [ pkgs.coreutils ];
+    script = ''
+      d=/var/lib/private/open-webui
+      ls -1t "$d"/core.* 2>/dev/null | tail -n +3 | while read -r f; do
+        rm -f "$f"
+      done
+    '';
+  };
+  systemd.timers.open-webui-core-prune = {
+    description = "Prune old Open WebUI core dumps daily";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      Persistent = true;
+      Unit = "open-webui-core-prune.service";
+    };
   };
 
   # Open WebUI activity metrics (last_active_at / chats) for Grafana.

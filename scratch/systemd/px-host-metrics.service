@@ -1,0 +1,14 @@
+# Host metrics for the node_exporter textfile collector. Installed by hand as
+# /etc/systemd/system/px-host-metrics.service; the sampler lives in
+# scratch/px-host-metrics.sh and is copied to /usr/local/sbin/px-host-metrics.sh.
+#
+# Root is required, not convenient: the backup watchdog's status line is under
+# /root/upgrade, which is mode 700. The sampler is read-only apart from the one
+# .prom file it renames into place.
+
+[Unit]
+Description=Write host backup and ZFS metrics for node_exporter
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/sbin/px-host-metrics.sh

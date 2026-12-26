@@ -1,0 +1,16 @@
+# One minute, because that is Prometheus's scrape interval: a slower sampler
+# makes every value look up to its own period staler than it is, and the point
+# of the watchdog-heartbeat metric is to notice a 15-minute sampler going quiet.
+# The script is silent and takes milliseconds, so this costs no log volume.
+
+[Unit]
+Description=Refresh host metrics for node_exporter every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

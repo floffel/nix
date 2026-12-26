@@ -54,8 +54,13 @@ groups:
         # For the containers that DO have their own quota: ten percent of
         # their own volume, not an absolute number, so a 8 GiB rootfs with
         # 4 GiB free stays quiet while a 6 GiB rootfs with 500 MiB free pages.
+        # role!="hypervisor" keeps the Proxmox host out: its root filesystem is
+        # an 89 GB LVM ext4, not a per-container quota, and ten percent of it
+        # (8.9 GB) is far too late to act on. Host thresholds are the absolute
+        # ones in the proxmox-host group. Negative matching also keeps every
+        # guest, which simply has no role label.
         expr: >-
-          node_filesystem_avail_bytes{job="node",mountpoint="/"}
+          node_filesystem_avail_bytes{job="node",mountpoint="/",role!="hypervisor"}
             / node_filesystem_size_bytes{job="node",mountpoint="/"} < 0.10
           and node_filesystem_size_bytes{job="node",mountpoint="/"} < 100e9
         for: 15m
@@ -218,3 +223,186 @@ groups:
           description: >-
             Dovecot's maildir++ layout needs one flat directory per mailbox;
             nested trees are invisible to every client.
+
+  # ---------------------------------------------------------------------------
+  # The Proxmox host. These rules only became expressible on 2026-12-26, when
+  # the host got its own node_exporter; before that the machine holding vzdump,
+  # restic, ZFS and pmxcfs was the one thing this file could not see, and every
+  # "did the backup actually run" question had to be answered by reading a file
+  # over SSH. Metrics from scratch/px-host-metrics.sh (textfile collector) plus
+  # node_exporter's own filesystem/systemd collectors.
+  #
+  # The nightly backup also pages on its own, straight from the watchdog. That
+  # duplication is deliberate: this path needs Prometheus, Alertmanager, the
+  # ntfy bridge and nixmonitoring to all be healthy, and 2026-11-26 was a case
+  # where the monitoring host sat on the storage that was failing.
+  # ---------------------------------------------------------------------------
+  - name: proxmox-host
+    rules:
+      - alert: HostFilesystemRunningLow
+        # Absolute thresholds because the host root is its own 89 GB LVM volume
+        # that holds /var/lib/secrets and /var/backups/host-secrets; the
+        # fleet-wide rules skip anything under 100 GB, so this volume was
+        # covered by nothing at all.
+        expr: node_filesystem_avail_bytes{job="node",role="hypervisor",mountpoint="/"} < 20e9
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Proxmox host root under 20 GB free ({{ $value | humanize1024 }})"
+          description: >
+            Host root is filling. Look at /var/backups, /var/log and
+            /var/lib/secrets growth; this volume is not the container pool, so
+            it will not be caught by the pool rules.
+
+      - alert: HostFilesystemAlmostFull
+        expr: node_filesystem_avail_bytes{job="node",role="hypervisor",mountpoint="/"} < 8e9
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Proxmox host root under 8 GB free ({{ $value | humanize1024 }})"
+          description: >
+            At zero pmxcfs and pve-cluster stop writing, which takes the whole
+            cluster's configuration with it, not just this host.
+
+      - alert: ZpoolNotHealthy
+        # A pool in FAULTED/DEGRADED/OFFLINE state can have terabytes free and
+        # pass every capacity rule in this file. Health is a different question
+        # from space, and until now nothing asked it.
+        expr: px_zpool_health == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ZFS pool {{ $labels.pool }} is {{ $labels.health }}"
+          description: >
+            Container rootfs and CI volumes live on these pools. Run zpool
+            status {{ $labels.pool }} and zpool events -v on the host.
+
+      - alert: ZpoolNearlyFull
+        expr: px_zpool_capacity_percent > 90
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ZFS pool {{ $labels.pool }} at {{ $value }}% capacity"
+          description: >
+            ZFS performance collapses and further writes can fail outright well
+            before a pool is literally full; act at 90%, not at 100%.
+
+      - alert: HostBackupNeverRan
+        # The sampler writes 0 whenever the watchdog's status line is missing or
+        # unreadable, so "cannot tell" and "never succeeded" both land here
+        # instead of looking like a healthy zero.
+        expr: px_backup_last_success_timestamp_seconds == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No confirmed off-host backup success on the Proxmox host"
+          description: >
+            Either the nightly restic run has never completed, or the watchdog's
+            status file is gone and the host is unmonitored. Check
+            /root/upgrade/status and systemctl status px-s3-backup.service.
+
+      - alert: HostBackupStale
+        # 26 h matches STALE_AFTER_SEC in scratch/px-backup-watch.sh: the run
+        # starts 23:30 +/- 20 min jitter, so one missed night is already visible.
+        expr: px_backup_last_success_age_seconds > 93600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Off-host backup is {{ $value | humanizeDuration }} old"
+          description: >
+            The nightly run was skipped or failed. Do not run destructive
+            upgrades until a success lands.
+
+      - alert: HostBackupVeryStale
+        expr: px_backup_last_success_age_seconds > 172800
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Off-host backup is {{ $value | humanizeDuration }} old"
+          description: >
+            Two or more nights without an off-host copy of every guest and the
+            host secrets. There is no second copy of the data.
+
+      - alert: HostBackupReportedFailure
+        # The watchdog rewrites its status line every 15 minutes, so a FAIL
+        # verdict lives about one pass: `for` has to stay well under that.
+        expr: px_backup_verdict_info{verdict="FAIL"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nightly backup exited with a failed verdict"
+          description: >
+            The run finished and declared itself broken. journalctl -u
+            px-s3-backup.service, then /root/upgrade/monitor.log.
+
+      - alert: HostBackupHung
+        expr: px_backup_verdict_info{verdict="HUNG"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Nightly backup is running past its 5 h ceiling"
+          description: >
+            A wedged restic run holds the repository lock, which also blocks
+            forget and prune. Check before restarting anything.
+
+      - alert: BackupWatchdogSilent
+        # The watchdog itself runs every 15 minutes. Without this rule a dead
+        # watchdog and a healthy backup are the same picture: no alerts, no
+        # pages, and no sign that the thing doing the looking stopped looking.
+        expr: px_backup_watchdog_last_run_age_seconds > 1800
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backup watchdog has not run for {{ $value | humanizeDuration }}"
+          description: >
+            Two or more missed passes. systemctl status
+            px-backup-watch.timer on the host.
+
+      - alert: HostSecretsArchiveStale
+        expr: px_host_secrets_archive_age_seconds > 93600
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No host-secrets archive newer than {{ $value | humanizeDuration }}"
+          description: >
+            /var/lib/secrets and the LXC configs bind-mount the DB passwords and
+            OIDC secret into the containers. Without them nixmatrix,
+            nixpostgresql, nixidm and nixnginx cannot start after a disk loss.
+
+      - alert: PmxcfsNotMounted
+        # If /etc/pve is not mounted, it is an empty directory, and the nightly
+        # host backup happily stores an empty directory and reports success.
+        expr: px_pmxcfs_mounted == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "/etc/pve is not a mountpoint on the Proxmox host"
+          description: >
+            The cluster FS is down or pmxcfs died, so every LXC config reads as
+            empty and cluster configuration writes are failing.
+
+      - alert: HostMetricsMissing
+        # Absent rather than up==0: node_exporter can be dead while the host is
+        # perfectly healthy, and that is the case where these rules go quiet
+        # without anyone noticing.
+        expr: absent(px_zpool_health)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No Proxmox host metrics at all"
+          description: >
+            node_exporter on the host is down or the target was removed, which
+            makes the host's disk, pools and backup state invisible again.

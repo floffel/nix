@@ -88,6 +88,17 @@
               "nixjupyter:9100"
             ];
           }
+          # The Proxmox host itself. Added 2026-12-26: it runs vzdump, restic,
+          # ZFS and pmxcfs -- the things that actually hold the data -- and was
+          # not scraped at all, so every rule in prometheus-alerts.yml could
+          # only ever see guests. Debian package, bound to vmbr1 only (the host
+          # has no input firewall: there is no /etc/pve/firewall/1.fw), and
+          # labelled role="hypervisor" so host-only rules can select it and the
+          # container-specific rules can exclude it.
+          {
+            targets = [ "proxmox:9100" ];
+            labels = { role = "hypervisor"; };
+          }
         ];
       }
       # Scraping Forgejo native Prometheus metrics

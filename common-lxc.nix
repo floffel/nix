@@ -288,8 +288,13 @@ in
     lib.mkIf (config.services.redis.servers.nextcloud.enable or false) selfHeal;
   systemd.services.redis-rspamd =
     lib.mkIf (config.services.redis.servers.rspamd.enable or false) selfHeal;
+  # Gated on the redis server rather than on services.paperless.*: on this
+  # fleet the paperless broker is declared as a redis server instance by the
+  # paperless module, and gating on the instance is what actually names the
+  # unit. The first attempt gated on services.paperless.server.enable, which
+  # evaluated false here, so redis-paperless silently kept Restart=no.
   systemd.services.redis-paperless =
-    lib.mkIf (config.services.paperless.server.enable or false) selfHeal;
+    lib.mkIf (config.services.redis.servers.paperless.enable or false) selfHeal;
   systemd.services.crowdsec-firewall-bouncer =
     lib.mkIf config.services.crowdsec-firewall-bouncer.enable selfHeal;
 

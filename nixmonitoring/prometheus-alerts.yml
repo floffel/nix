@@ -19,7 +19,7 @@ groups:
         # (2-4 GiB on nixnsd/nixunbound/nixidm/nixjitsi/nixmatrix) and an
         # absolute threshold fired permanently on all of them -- nine pages
         # that meant nothing, which is worse than no rule at all. Their own
-        # quota is covered by ContainerQuotaAlmostFull below.
+        # quota is covered by the three ContainerQuota rules below.
         expr: >-
           node_filesystem_avail_bytes{job="node",mountpoint="/"} < 60e9
           and node_filesystem_size_bytes{job="node",mountpoint="/"} > 100e9
@@ -50,6 +50,34 @@ groups:
             Nextcloud and Forgejo fail together (2026-11-26). Reclaim space
             before it is empty, not after.
 
+      - alert: ContainerQuotaRunningLow
+        # Early tier for the containers that carry their own ZFS refquota.
+        #
+        # Percentage alone is blind in the other direction: ten percent of the
+        # 6 GiB volumes nixnsd/nixunbound/nixwireguard ran on is 600 MiB, which
+        # is LESS than a nixos-rebuild needs to build a second system profile.
+        # A container could therefore sit green at "11% free" and fail the one
+        # operation that would have fixed it, which is what happened on
+        # nixidm: 1.3 GiB free, every rule quiet, and a rebuild there would
+        # have run out of room part-way through.
+        # Twenty percent is the point where growing the volume is still a
+        # planned change: pct resize <vmid> rootfs <size> is live and instant
+        # here, because the guest root IS the ZFS dataset, so there is no
+        # filesystem to grow and no reboot.
+        expr: >-
+          node_filesystem_avail_bytes{job="node",mountpoint="/",role!="hypervisor"}
+            / node_filesystem_size_bytes{job="node",mountpoint="/"} < 0.20
+          and node_filesystem_size_bytes{job="node",mountpoint="/"} < 100e9
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: own volume only {{ $value | humanizePercentage }} free"
+          description: >-
+            Headroom on this container's own Proxmox volume is getting thin.
+            Grow it from the host (pct resize <vmid> rootfs <size>) before
+            planning a rebuild on it.
+
       - alert: ContainerQuotaAlmostFull
         # For the containers that DO have their own quota: ten percent of
         # their own volume, not an absolute number, so a 8 GiB rootfs with
@@ -72,6 +100,26 @@ groups:
             This container is close to exhausting its own Proxmox volume. It
             cannot take other containers down, but it will fill for its own
             services.
+
+      - alert: ContainerQuotaOutOfRoom
+        # The floor under the percentage rules: at a few hundred MiB the next
+        # writer wins, and the scrapes are 15 s apart with rebuilds that add
+        # gigabytes, so "10% left" on a small volume can already be too late
+        # to act on. Absolute bytes, so the threshold means the same thing on
+        # a 12 GiB nixnsd as on a 32 GiB nixopenwebui.
+        expr: >-
+          node_filesystem_avail_bytes{job="node",mountpoint="/",role!="hypervisor"} < 750e6
+          and node_filesystem_size_bytes{job="node",mountpoint="/"} < 100e9
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $value | humanize1024 }} free on its own volume"
+          description: >-
+            Not enough room left to rebuild or garbage-collect. Reclaim inside
+            the guest (nix-collect-garbage) or grow the volume from the host
+            (pct resize <vmid> rootfs <size>) now; at zero the services on
+            this container fail on their next write.
 
       - alert: CiVolumeAlmostFull
         # The CI docker data root is a separate dataset with its own quota, so
@@ -290,6 +338,60 @@ groups:
           description: >
             ZFS performance collapses and further writes can fail outright well
             before a pool is literally full; act at 90%, not at 100%.
+
+      - alert: SnapshotHistoryLarge
+        # Space that belongs to no live filesystem. Measured on 2026-12-27:
+        # nixforgejo-runner's rootfs held ~124 GiB of pre-upgrade snapshots
+        # against 8.5 GiB of actual data, on a pool that read as 36% used.
+        # The guest cannot see this -- df inside a container reports its own
+        # refquota headroom -- so without this rule the only symptom is a
+        # container being told to grow a volume that is full of history.
+        expr: px_snapshot_history_bytes > 20e9
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.dataset }}: {{ $value | humanize1024 }} held by snapshots"
+          description: >
+            Snapshots are holding this volume's quota. Check
+            journalctl -u px-snapshot-prune.service, then
+            /usr/local/sbin/px-prune-snapshots.sh (dry run by default).
+
+      - alert: SnapshotPruneNotRunning
+        # The prune timer is weekly and keeps the newest snapshot per volume,
+        # so a volume with several snapshots should never carry six weeks of
+        # history. count > 2 keeps a young container with one protected
+        # snapshot from paging forever.
+        expr: >-
+          px_snapshot_oldest_age_seconds > 5184000
+          and px_snapshot_count > 2
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.dataset }}: oldest snapshot is {{ $value | humanizeDuration }} old"
+          description: >
+            The weekly prune has not removed anything on this volume for over
+            a month. systemctl status px-snapshot-prune.timer on the host.
+
+      - alert: HostMetricsScriptTooOld
+        # Drift, not disk. The host has no checkout of this repository, so
+        # /usr/local/sbin is populated by hand, and from 2026-11-01 to
+        # 2026-12-26 the host ran a stale copy of a backup script whose metrics
+        # looked healthy for eight weeks. The sampler reports its own sha256,
+        # and any copy predating that change reports nothing -- so a missing
+        # series means the host is running something older than the repository
+        # believes it is, which is the condition worth paging for.
+        expr: absent(px_host_metrics_script_info)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Proxmox host's metrics sampler does not report its own version"
+          description: >
+            Either node_exporter on the host is down, or /usr/local/sbin/
+            px-host-metrics.sh is a stale copy. Run
+            scratch/install-px-host-metrics.sh from the repository on the host.
 
       - alert: HostBackupNeverRan
         # The sampler writes 0 whenever the watchdog's status line is missing or

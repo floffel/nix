@@ -1532,6 +1532,20 @@ EOF
         listen_uri = "127.0.0.1:8080";
       };
       prometheus.listen_addr = "0.0.0.0";
+      # nixos-26.11 also moved the state directory: the 26.05 module hardcoded
+      # data_dir = /var/lib/crowdsec/state, the new default is
+      # /var/lib/crowdsec/data. Taken at face value the upgrade abandons the
+      # existing database and hub in state/ and opens a fresh pair, and it
+      # silently disconnects the GeoIP databases -- the tmpfiles rules near the
+      # top of this file install them as /var/lib/crowdsec/state/GeoLite2-*.mmdb,
+      # so country/ASN would simply stop being enriched into decisions. Pinning
+      # the old path keeps both. db_path/hub_dir/index_path are option defaults
+      # interpolated from data_dir, so they follow it.
+      #
+      # Same reasoning applies to nixnginx, only worse: its state/ holds the
+      # central LAPI database that every other host reports to, so an upgrade
+      # must not be allowed to relocate it either.
+      config_paths.data_dir = "/var/lib/crowdsec/state";
     };
     settings.acquisitions = [
       {

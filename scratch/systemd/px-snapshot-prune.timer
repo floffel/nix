@@ -3,6 +3,9 @@
 # the prune script refuses to touch a dataset that carries an @vzdump snapshot,
 # but a prune that has to skip half the fleet is a prune that did nothing.
 # Persistent=true catches up a host that was down over Sunday.
+# Note that Persistent=true also runs once immediately when the unit is first
+# enabled, because there is no stored timestamp to compare against -- the guard
+# in the script turns that into a clean DECLINED exit, not a failed unit.
 
 [Unit]
 Description=Prune old container snapshots weekly

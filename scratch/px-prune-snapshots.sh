@@ -33,27 +33,47 @@
 #   px-prune-snapshots.sh                  dry run (default, destroys nothing)
 #   px-prune-snapshots.sh --run            destroy what the policy allows
 #   px-prune-snapshots.sh --keep-days 30 --run
+#   px-prune-snapshots.sh --run --only 108 --only 101
+#
+# --only restricts the pass to one VMID (repeatable). It exists because the
+# nightly run works through the guests in order: while it is still going, the
+# volumes it has already finished are safe to prune and the ones it has not
+# reached are the ones the RUNNING guard is protecting. Rather than override
+# the guard, prune the finished half.
 #
 # Exit: 0 when the pass completed (including "nothing to do"); 1 if zfs is
 # missing, a snapshot could not be read, or a destroy failed.
+#
+# Declining because the backup is running exits 0, and that distinction is the
+# whole point: on 2026-12-27 the timer fired minutes after it was installed
+# (Persistent=true with no stored timestamp runs at once), the guard did its job
+# and refused, and systemd filed that as a failed unit -- a page for the guard
+# working correctly. A refusal is the policy winning, not the job breaking;
+# "the prune has not run in six weeks" is what deserves paging, and
+# SnapshotPruneNotRunning covers exactly that.
 
 set -uo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 KEEP_DAYS=21
 RUN=0
+ONLY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --run) RUN=1; shift ;;
     --dry-run) RUN=0; shift ;;
     --keep-days) KEEP_DAYS=${2:-}; shift 2 ;;
+    --only) ONLY="$ONLY ${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,/^# Exit/p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 1 ;;
   esac
 done
 
 case "$KEEP_DAYS" in ''|*[!0-9]*) echo "ERROR: --keep-days needs a number" >&2; exit 1 ;; esac
+for w in $ONLY; do
+  case "$w" in ''|*[!0-9]*) echo "ERROR: --only needs a VMID" >&2; exit 1 ;; esac
+done
 command -v zfs >/dev/null 2>&1 || { echo "ERROR: zfs not in PATH (run this on the host)" >&2; exit 1; }
 
 NOW=$(date +%s)
@@ -66,9 +86,10 @@ KEEP_RUNNING=${KEEP_RUNNING:-1}
 
 if [ "$RUN" = 1 ] && [ "$KEEP_RUNNING" = 1 ] && [ -r "$STATUS" ]; then
   if grep -q 'verdict=RUNNING' "$STATUS" 2>/dev/null; then
-    echo "REFUSING to prune: the nightly backup is running ($(cat "$STATUS"))"
-    echo "Try again when it finishes, or override with KEEP_RUNNING=0."
-    exit 1
+    echo "DECLINED: the nightly backup is running ($(cat "$STATUS"))"
+    echo "Nothing destroyed. This is the guard working; the next timer tick"
+    echo "tries again, and KEEP_RUNNING=0 overrides it deliberately."
+    exit 0
   fi
 fi
 
@@ -77,9 +98,23 @@ echo "px-prune-snapshots: $(date -Is) keep_days=$KEEP_DAYS mode=$( [ "$RUN" = 1 
 # Container rootfs and mount-point volumes only.  vm-* datasets are qemu disks
 # (their snapshots are managed by whoever took them) and anything else on these
 # pools is not a container root we created a pre-upgrade snapshot of.
-DATASETS=$(zfs list -H -o name -t filesystem,volume 2>/dev/null \
+ALL=$(zfs list -H -o name -t filesystem,volume 2>/dev/null \
   | grep -E '/subvol-[0-9]+-(disk|mp)-[0-9]+$' | sort)
-[ -n "$DATASETS" ] || { echo "ERROR: no subvol-*-disk-* datasets found" >&2; exit 1; }
+[ -n "$ALL" ] || { echo "ERROR: no subvol-*-disk-* datasets found" >&2; exit 1; }
+
+DATASETS=""
+for ds in $ALL; do
+  if [ -n "$ONLY" ]; then
+    dsid=$(printf '%s' "$ds" | sed -n 's#.*/subvol-\([0-9]\+\)-.*#\1#p')
+    match=0
+    for w in $ONLY; do
+      [ "$w" = "$dsid" ] && match=1
+    done
+    [ "$match" = 1 ] || continue
+  fi
+  DATASETS="$DATASETS $ds"
+done
+[ -n "$DATASETS" ] || { echo "ERROR: no volume matched --only$ONLY" >&2; exit 1; }
 
 for ds in $DATASETS; do
   # name + creation epoch, oldest first.  -p makes `creation` a number; without

@@ -1,6 +1,8 @@
 [Unit]
 Description=Ship the Proxmox host journal to Loki and count security signals
-Documentation=https://github.com/floffel/nix scratch/px-journal-ship.py
+# One URL per line: systemd parses the value as a whitespace-separated URL list
+# and logs "Invalid URL, ignoring" on every start for anything that is not one.
+Documentation=https://github.com/floffel/nix/blob/main/scratch/px-journal-ship.py
 After=network-online.target
 Wants=network-online.target
 

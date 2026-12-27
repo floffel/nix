@@ -205,6 +205,22 @@ auditor, because it is read as a clean bill of health.
   finding now also names the top three source addresses, because "who" is the
   first question and the answer is already in the log line.
 
+## Deploying a change to audit.py
+
+Two containers, one hash, so the order matters and the failure is self-inflicted
+noise rather than a hole:
+
+1. Edit `audit.py`, recompute `shasum -a 256`, write the new value into
+   `AuditorCopyStale` in `nixmonitoring/prometheus-alerts.yml`, commit, push.
+2. `nixos-rebuild switch` on **CT118** (it pulls the repo itself: `/root/deploy.sh`).
+3. `nixos-rebuild switch` on **CT113**, which is what actually loads the rules
+   file. Skipping this leaves the old hash in the running rule set while CT118
+   publishes the new one, and `AuditorCopyStale` goes pending for an hour later —
+   a false alarm about a copy that is in fact current, raised by the one rule
+   whose job is to catch a copy that is stale.
+
+The alert has `for: 2h`, so doing both switches in one sitting never pages.
+
 ## Known limits
 
 * Prometheus rules cannot query Loki, so anything log-derived becomes a metric

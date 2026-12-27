@@ -874,7 +874,7 @@ groups:
         # own sha256 and this matcher is the repository's. Bump it in the same
         # commit as nixmonitoring/nightly-recap.py, and switch nixmonitoring
         # afterwards or this fires against a copy that is current.
-        expr: absent(recap_script_info{sha256="5e4f11a0073b519cf5169907090f8f05ecd82e1e52713991c4694604612e2d7c"})
+        expr: absent(recap_script_info{sha256="4d29c9c13c9b819ffa73879829cc9b3515828f65c2a9443e3f80cc7157ab06f4"})
         for: 2h
         labels:
           severity: warning

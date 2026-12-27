@@ -70,16 +70,26 @@ def get(url, timeout=25):
         return json.loads(response.read().decode("utf-8", "replace"))
 
 
-def scalar(query):
-    """One number from an instant query, or None. None means "no series", which
-    callers must treat as unknown rather than as zero -- the difference between
-    "nothing is broken" and "nobody looked"."""
+def scalar(query, empty=None):
+    """One number from an instant query.
+
+    An empty result is not the same thing as a failed query, and it does not
+    mean the same thing twice: `count(up == 0)` answers with no series when no
+    target is down, so reading that as unknown made the digest claim "scrape
+    targets: unknown" on a healthy fleet; but `time() - max(px_backup_...)`
+    answering with no series means the metric has never appeared, and reading
+    *that* as zero would call a dead exporter green.
+
+    So the caller decides, per query, what an empty answer means. `empty` is
+    that value; without it an empty answer is None, which every check treats as
+    "could not look" and therefore never as green.
+    """
     try:
         result = get("%s/api/v1/query?query=%s" % (PROM, urllib.parse.quote(query)))["data"]["result"]
     except (urllib.error.URLError, OSError, ValueError, KeyError):
         return None
     if not result:
-        return None
+        return empty
     try:
         return float(result[0]["value"][1])
     except (KeyError, IndexError, TypeError, ValueError):
@@ -98,18 +108,26 @@ def first_label(query, label):
 
 
 def firing_alerts():
-    """Names of currently firing alerts.
+    """Names of alerts in state=firing right now.
 
     /api/v1/alerts and not the ALERTS metric: this fleet runs Prometheus 3.16,
     where an instant query for ALERTS comes back empty, so a check written
     against it would report "no alerts firing" forever -- including during an
     outage. The endpoint is what the UI itself uses.
+
+    Pending alerts are excluded on purpose. Every alert here has to sit through
+    a `for:` window first, so a pending one is an incident that is minutes from
+    firing or one that already resolved itself; the digest posts once a night,
+    and an all-clear that fails because something was mid-window at 02:45 would
+    be amber for a reason nobody can act on. It also means the digest never
+    double-reports: if the pending alert does fire, you get the page.
     """
     try:
         alerts = get("%s/api/v1/alerts" % PROM)["data"]["alerts"]
     except (urllib.error.URLError, OSError, ValueError, KeyError):
         return None
-    return sorted({str((a.get("labels") or {}).get("alertname", "?")) for a in alerts or []})
+    return sorted({str((a.get("labels") or {}).get("alertname", "?"))
+                   for a in alerts or [] if a.get("state") == "firing"})
 
 
 def hours(seconds):
@@ -124,7 +142,10 @@ def checks():
     """
     out = []
 
-    total, down = scalar("count(up)"), scalar("count(up == 0)")
+    # No series for `up == 0` means no target is down, which is the healthy
+    # answer. No series for `count(up)` means Prometheus is scraping nothing,
+    # which is not.
+    total, down = scalar("count(up)"), scalar("count(up == 0)", empty=0)
     if total is None or down is None or total == 0:
         out.append(("targets", None, "scrape targets: unknown (Prometheus returned nothing)"))
     else:
@@ -162,9 +183,14 @@ def checks():
     if audit_age is None:
         out.append(("audit", None, "audit: unknown (the auditor has never reported)"))
     else:
-        ok = (audit_age <= AUDIT_MAX_AGE and (critical or 0) == 0 and confined == 1)
-        out.append(("audit", ok, "fleet audit %s ago: %d critical finding(s), egress %s"
-                    % (hours(audit_age), int(critical or 0),
+        # `critical == 0` rather than `not critical`: an unreadable count is
+        # None, and None must never satisfy "zero critical findings" -- which is
+        # what `(critical or 0) == 0` would have done.
+        ok = audit_age <= AUDIT_MAX_AGE and critical == 0 and confined == 1
+        out.append(("audit", ok, "fleet audit %s ago: %s, egress %s"
+                    % (hours(audit_age),
+                       "unknown critical count" if critical is None
+                       else "%d critical finding(s)" % int(critical),
                        "confined" if confined == 1 else "NOT CONFIRMED")))
 
     ship_age = scalar("time() - max(px_journal_last_heartbeat_timestamp_seconds)")

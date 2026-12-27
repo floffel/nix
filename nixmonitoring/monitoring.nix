@@ -295,7 +295,11 @@
   services.prometheus.exporters.blackbox = {
     enable = true;
     listenAddress = "127.0.0.1";
-    bindPort = 9115;
+    # "port", not "bindPort" -- the other prometheus exporters in this file use
+    # the module default, so this option name had never been written down here.
+    # Caught by a build-only pass before the switch, which is the only reason
+    # it never reached a running container.
+    port = 9115;
     configFile = pkgs.writeText "blackbox.yml" ''
       modules:
         http_endpoint:

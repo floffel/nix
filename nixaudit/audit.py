@@ -39,8 +39,8 @@ import urllib.request
 
 LOKI = os.environ.get("LOKI_URL", "http://10.20.20.23:3100")
 PROM = os.environ.get("PROM_URL", "http://10.20.20.23:9090")
-LLM_URL = os.environ.get("LLM_URL", "")            # OpenAI-compatible /v1/chat/completions
-LLM_MODEL = os.environ.get("LLM_MODEL", "")
+LLM_BASE = os.environ.get("LLM_BASE_URL", "")      # OpenAI-compatible .../v1
+LLM_MODEL = os.environ.get("LLM_MODEL", "")        # empty -> discovered from /v1/models
 LLM_KEY_FILE = os.environ.get("LLM_KEY_FILE", "")
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "180"))
 
@@ -280,11 +280,36 @@ in summary and return an empty concerns list. Set confidence honestly: counts \
 alone rarely support high."""
 
 
+def llm_headers(key):
+    return {"Content-Type": "application/json", "Content-Encoding": "gzip",
+            "Authorization": "Bearer %s" % key}
+
+
+def discover_model(key):
+    """Ask the gateway what it serves. This endpoint hosts one model and its
+    identifier changes when the operator swaps it, and a hardcoded name would
+    turn a routine upgrade into a week of nixaudit_llm_ok 0 -- which is exactly
+    the class of silent failure this whole container exists to make noise about."""
+    try:
+        request = urllib.request.Request(LLM_BASE + "/models",
+                                         headers=llm_headers(key), method="GET")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        models = data.get("data") or []
+        if models:
+            model = str(models[0].get("id", "")).strip()
+            print("llm: discovered model %s" % model, file=sys.stderr, flush=True)
+            return model
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as exc:
+        print("model discovery failed: %s" % exc, file=sys.stderr, flush=True)
+    return ""
+
+
 def ask_llm(digest, samples):
     """One completion, temperature 0, schema-validated. Any failure returns None
     and the run still succeeds: stage 1 already decided whether to page, and a
     missing paragraph must not look like an incident."""
-    if not LLM_URL or not LLM_MODEL or not LLM_KEY_FILE:
+    if not LLM_BASE or not LLM_KEY_FILE:
         print("LLM not configured; skipping triage", file=sys.stderr, flush=True)
         return None
     try:
@@ -297,15 +322,18 @@ def ask_llm(digest, samples):
     user = ("Deterministic findings from tonight's checks (fixed thresholds; \
 treat as facts):\n%s\n\nError-line counts per host:\n%s\n\n<UNTRUSTED>\n%s\n</UNTRUSTED>"
             % (json.dumps(findings, indent=1)[:12000], digest, "\n".join(samples)))
-    body = {"model": LLM_MODEL, "temperature": 0, "max_tokens": 900,
+    model = LLM_MODEL or discover_model(key)
+    if not model:
+        print("no usable model id; skipping triage", file=sys.stderr, flush=True)
+        return None
+    body = {"model": model, "temperature": 0, "max_tokens": 900,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": user}]}
     try:
         request = urllib.request.Request(
-            LLM_URL,
+            LLM_BASE + "/chat/completions",
             data=gzip.compress(json.dumps(body).encode("utf-8")),
-            headers={"Content-Type": "application/json", "Content-Encoding": "gzip",
-                     "Authorization": "Bearer %s" % key},
+            headers=llm_headers(key),
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=LLM_TIMEOUT) as response:

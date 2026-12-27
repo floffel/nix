@@ -82,8 +82,10 @@ in
       Environment = [
         "LOKI_URL=http://${nixmonitoring}:3100"
         "PROM_URL=http://${nixmonitoring}:9090"
-        "LLM_URL=http://${llmHost}:8123/v1/chat/completions"
-        "LLM_MODEL=gpt-oss-120b"
+        # The base URL only: the model id is discovered from /v1/models at run
+        # time, because this gateway serves one model and its name changes when
+        # the operator swaps it.
+        "LLM_BASE_URL=http://${llmHost}:8123/v1"
         "LLM_KEY_FILE=${secretsDir}/llm-key"
       ];
 

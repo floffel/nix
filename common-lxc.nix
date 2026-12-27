@@ -127,7 +127,12 @@ in
   # files here; node-exporter picks them up on the next scrape.
   systemd.tmpfiles.settings."10-node-exporter-textfile" = {
     "/var/lib/node-exporter-textfile".d = {
-      mode = "0755";
+      # 2775 rather than 0755 so an unprivileged service can publish metrics:
+      # with setgid, files created here inherit the node-exporter group, which is
+      # what keeps the exporter able to read them while the writer stays
+      # non-root. Writers opt in by joining the group (see nixaudit/audit.nix);
+      # nothing else is a member, so this widens access to no one.
+      mode = "2775";
       user = "node-exporter";
       group = "node-exporter";
     };

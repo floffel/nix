@@ -54,6 +54,11 @@
       fd01::26 niximmich.hosts.local.minnecker.com niximmich
       10.20.20.27 nixjupyter.hosts.local.minnecker.com nixjupyter
       fd01::27 nixjupyter.hosts.local.minnecker.com nixjupyter
+      # nixaudit is the nightly auditor (nixaudit/). It resolves names by IP and
+      # its own egress rule allows exactly two destinations, so this entry exists
+      # for Prometheus' target list and for humans, not for the auditor itself.
+      10.20.20.28 nixaudit.hosts.local.minnecker.com nixaudit
+      fd01::28 nixaudit.hosts.local.minnecker.com nixaudit
     '';
   };
 }

@@ -80,6 +80,11 @@
               "nixjitsi:9100"
               "nixnsd:9100"
               "nixunbound:9100"
+              # The nightly auditor publishes nixaudit_* through the textfile
+              # collector; without this target the auditor could stop running
+              # entirely and the only symptom would be a missing report nobody
+              # reads. See nixaudit/ and the AuditorStale rule.
+              "nixaudit:9100"
               # nixpaperless and nixjupyter both run prometheus-node-exporter
               # (common-lxc.nix enables it for every container) but were never
               # listed here, so a full disk or a failed unit on them stayed

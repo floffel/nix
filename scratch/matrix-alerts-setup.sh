@@ -179,10 +179,14 @@ echo "hookId: recorded in the bot's room account data"
 # The mention, and when it is applied.  A mention is what makes a phone buzz,
 # so it has to mean something: mentioning on every message trains you to
 # ignore the pager, which is worse than no pager.  The bridge prefixes critical
-# payloads with the red-circle marker, so the marker is the contract between
-# the two files -- warnings and all-clears land in the room and wait to be
-# read, criticals reach into your pocket.  If you change the prefix in
-# nixmonitoring/matrix-bridge.py, change the marker here too.
+# payloads with the red-circle marker, so the marker is the contract between the
+# two files, and it is the whole notification policy in one substring: red
+# mentions you and nothing else does, which is what lets Element's "mentions
+# only" setting wake you for incidents while the amber warnings and the green
+# nightly all-clear wait in the room to be read.  Amber and green come from the
+# same bridge (nixmonitoring/matrix-bridge.py) and are deliberately unmentioned.
+# If you change a prefix there, change the marker here too -- and re-run this
+# script, because the transform function lives in room state.
 # No double quotes and no backslashes: this string is embedded in JSON.
 CRIT_MARK="🔴"
 TRANSFORM="var t = (data && typeof data.text === 'string' && data.text.length) ? data.text : JSON.stringify(data); var r = { version: 'v2', msgtype: 'm.text', plain: t, hints: { showUrlPreviews: false } }; if (t.indexOf('"$CRIT_MARK"') !== -1) { r.mentions = { user_ids: ['"$ALERT_USER"'] }; } result = r;"
@@ -247,6 +251,9 @@ echo "Pager is live."
 echo "  room        : #alerts:${DOMAIN}  ($ROOM)"
 echo "  webhook URL : $HOOKID_URL"
 echo "  payload     : {\"text\": \"...\"}  (markdown; anything else is JSON-stringified)"
+echo
+echo "Lights: red mentions you, amber and green stay silent.  Set the room in"
+echo "Element to Notifications -> Mentions and keywords, and only red buzzes."
 echo
 echo "The webhook URL is a secret (it is the only credential for posting)."
 echo "Install it on nixmonitoring as root:"

@@ -1,0 +1,46 @@
+[Unit]
+Description=Ship the Proxmox host journal to Loki and count security signals
+Documentation=https://github.com/floffel/nix scratch/px-journal-ship.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/px-journal-ship.py
+Restart=always
+RestartSec=5s
+
+# A static user rather than DynamicUser: SupplementaryGroups=systemd-journal is
+# what grants read access to /var/log/journal, and with a static uid the group
+# ownership of the cursor file survives restarts and reinstalls.
+User=pxjournal
+Group=pxjournal
+SupplementaryGroups=systemd-journal
+StateDirectory=px-journal-ship
+# ProtectSystem=strict makes the whole filesystem read-only except these, and
+# the textfile directory is the only place outside its state that it writes.
+ReadWritePaths=/var/lib/prometheus/node-exporter
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

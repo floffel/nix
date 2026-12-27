@@ -699,6 +699,83 @@ groups:
             degraded. Check systemctl status loki and
             journalctl -u loki -n 50.
 
+  # The hypervisor's own journal. Every guest shipped logs to Loki; the host
+  # that owns all of them did not, so root SSH logins, kernel messages, vzdump
+  # and pmxcfs were invisible to anything that reads logs centrally -- and this
+  # host runs no fail2ban and no CrowdSec bouncer, so sshd was both unguarded
+  # and unwatched. These rules watch the shipper and the signals it counts.
+  - name: host-logging
+    rules:
+      - alert: HostSshAuthFailureBurst
+        # sshd on the hypervisor is reachable from the VPN with pubkey-only root
+        # login and nothing blocks attempts, so a burst of failures is the only
+        # signal there is. Five in fifteen minutes is far above a mistyped key
+        # on a laptop and far below noise, because a normal day here records
+        # zero failures.
+        #
+        # Counted at ingest by the shipper (see PATTERNS in
+        # scratch/px-journal-ship.py): Prometheus rules cannot query Loki, so
+        # anything log-derived has to become a metric where the log is read.
+        expr: increase(px_journal_log_events_total{kind="ssh_auth_failure"}[15m]) > 5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanize }} SSH authentication failures on the hypervisor in 15m"
+          description: >-
+            Something is guessing at root on px and nothing blocks it. Check
+            journalctl -u ssh --since -2h on the host, then look at
+            /root/.ssh/authorized_keys and consider an AllowUsers line or a
+            bouncer on the host.
+
+      - alert: JournalShipperStale
+        # The shipper writes a heartbeat every five seconds while its loop is
+        # alive, so this fires on wedged or dead, not on quiet: an idle host
+        # still beats. Without this the shipper could have stopped the day it
+        # was installed and the only symptom would be a log gap found weeks
+        # later, which is exactly how the LLM backend stayed broken for 24 days.
+        expr: time() - px_journal_last_heartbeat_timestamp_seconds > 900
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The host journal shipper has not run for {{ $value | humanizeDuration }}"
+          description: >-
+            systemctl status px-journal-ship and journalctl -u px-journal-ship
+            -n 30 on the Proxmox host.
+
+      - alert: JournalShipperDropping
+        # Loki unreachable means the buffer wraps and the oldest lines go. That
+        # is deliberate -- bounded memory on a hypervisor beats an unbounded
+        # queue -- but it has to be loud, because "we have logs" is the one
+        # assumption an intrusion investigation cannot afford to get wrong.
+        expr: increase(px_journal_dropped_total[30m]) > 1000
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host journal lines are being dropped: {{ $value | humanize }} in 30m"
+          description: >-
+            Loki could not be reached and the buffer wrapped, so host log lines
+            from this window are gone. Check Loki on nixmonitoring and the push
+            errors in journalctl -u px-journal-ship.
+
+      - alert: JournalShipperCopyStale
+        # Same trick as BackupWatchdogCopyStale: the shipper reports its own
+        # sha256 and this matcher is the repository's. Any drift -- a hand-edit
+        # on the host, a forgotten reinstall -- makes the series stop matching
+        # and pages. Bump this hash in the same commit as the script.
+        expr: absent(px_journal_shipper_info{sha256="5807c6ae58ca759940e519ff90b0c86b7347144fdea08ad178985d1c53ad5048"})
+        for: 45m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The host journal shipper is not the copy in the repository"
+          description: >-
+            /usr/local/sbin/px-journal-ship.py on px differs from
+            scratch/px-journal-ship.py, or the shipper is not installed. Re-run
+            scratch/install-px-journal-ship.sh on the host.
+
   - name: crowdsec
     rules:
       - alert: CrowdSecBanSpike

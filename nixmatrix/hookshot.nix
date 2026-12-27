@@ -77,7 +77,13 @@ url: "http://127.0.0.1:${toString appservicePort}"
 sender_localpart: hookshot
 rate_limited: false
 namespaces:
-  aliases: []
+  aliases:
+    # Exactly the one alias the pager room gets, not a wildcard: an empty
+    # namespace made createRoom fail with M_EXCLUSIVE ("This application
+    # service has not reserved this kind of alias"), and reserving #alerts_.*
+    # would let the bridge claim names it has no business claiming.
+    - regex: '#alerts:minnecker\.com'
+      exclusive: true
   rooms: []
   users:
     - regex: "@hookshot:${domain}"

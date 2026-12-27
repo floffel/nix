@@ -60,8 +60,15 @@ BRIDGE=${BRIDGE:-http://10.20.20.23:9099/}
 TOKEN_FILE=${TOKEN_FILE:-/var/lib/secrets/pager/bridge-token}
 
 notify() {
-  # notify <title> <text> <priority> <tags>
-  local title="$1" prio="$3" tags="$4" body out rc
+  # notify <title> <text> <priority> <tags> [level]
+  #
+  # `level` is the traffic light the bridge puts in front of the message
+  # (red|amber|green, see nixmonitoring/matrix-bridge.py). It is passed
+  # explicitly instead of being derived from `priority`, because priority
+  # predates the third light: this script also posts on *success*, and a
+  # success that says nothing about its own importance arrives with no prefix --
+  # which is indistinguishable from a warning nobody marked.
+  local title="$1" prio="$3" tags="$4" level="${5:-}" body out rc
   # Strip the characters that would break the JSON string rather than pulling
   # in a JSON encoder for one line of output.
   body=$(printf '%s' "$2" | tr -d '"\\' | tr '\n\t' '  ' | cut -c1-280)
@@ -73,8 +80,14 @@ notify() {
     # page has to leave evidence, not just a memory.
     echo "$(date -Is) notify NO TOKEN at $TOKEN_FILE" >>"$LOG"
   fi
+  # Built by hand, and only because the body is already stripped of quotes and
+  # backslashes above; the level is a fixed word from our own call sites, never
+  # from the backup output, so it needs no stripping of its own.
+  local json="{\"title\":\"$title\",\"text\":\"$body\",\"priority\":\"$prio\",\"tags\":\"$tags\""
+  [ -n "$level" ] && json="$json,\"level\":\"$level\""
+  json="$json}"
   out=$(curl -fsS -m 10 -X POST "$BRIDGE" "${auth[@]}" -H 'Content-Type: application/json' \
-        --data-binary "{\"title\":\"$title\",\"text\":\"$body\",\"priority\":\"$prio\",\"tags\":\"$tags\"}" 2>&1)
+        --data-binary "$json" 2>&1)
   rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "$(date -Is) notify FAILED bridge=$BRIDGE rc=$rc out=$out" >>"$LOG"
@@ -111,7 +124,7 @@ alert() {
   echo "$sig" >"$f"
   echo "$(date -Is) $msg" >>"$ALERTS"
   echo "$(date -Is) ALERT $msg" >>"$LOG"
-  notify "backup ALERT ($sig)" "$msg" high rotating_light
+  notify "backup ALERT ($sig)" "$msg" high rotating_light red
 }
 
 status_line() {
@@ -176,7 +189,7 @@ if [ "${inactive_ts:-n/a}" != "n/a" ]; then
         # breaks. One page per run, on the same transition that writes the
         # verdict, so it cannot repeat within a run.
         summary=$(echo "$outcome" | grep -E "repository: [0-9]|no errors were found" | tr '\n' ' ')
-        notify "backup OK" "nightly restic finished, main_status=0. ${summary:-no repository summary line found}" default white_check_mark
+        notify "backup OK" "nightly restic finished, main_status=0. ${summary:-no repository summary line found}" default white_check_mark green
       else
         alert "fail-$exit_epoch" "BACKUP-FAIL unit=$UNIT main_status=$rc -- check before running destructive upgrades"
         status_line "FAIL" "main_status=$rc" "$lse"

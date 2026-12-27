@@ -852,6 +852,40 @@ groups:
             (probe_success{instance="llm-backend"}). The deterministic checks are
             unaffected.
 
+      - alert: NightlyRecapStale
+        # The digest is the fleet's "someone looked" signal, so its absence is
+        # the finding: 30h is one missed night plus the timer's jitter. The
+        # series keeps being scraped even when the file stops changing, which is
+        # why this is an age test on the timestamp and not a missing-series test.
+        expr: time() - recap_last_run_timestamp_seconds > 108000
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The nightly fleet digest has not posted for {{ $value | humanizeDuration }}"
+          description: >-
+            systemctl status nightly-recap.timer and journalctl -u
+            nightly-recap.service on nixmonitoring. Either the timer, the
+            bridge, or the digest itself is broken; the room looking quiet is
+            not evidence that the fleet is.
+
+      - alert: NightlyRecapCopyStale
+        # Same trick as the auditor and the host scripts: the digest reports its
+        # own sha256 and this matcher is the repository's. Bump it in the same
+        # commit as nixmonitoring/nightly-recap.py, and switch nixmonitoring
+        # afterwards or this fires against a copy that is current.
+        expr: absent(recap_script_info{sha256="1e258659c872fa566eb28ba49205f8b9e89159a884077a16f545648769a74d40"})
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The nightly digest is not the copy in the repository"
+          description: >-
+            The recap that is posting to the room was built from a different
+            nightly-recap.py than the one in the repository, or nixmonitoring
+            has not been switched since it changed. Run nixos-rebuild switch on
+            nixmonitoring.
+
       - alert: AuditorCopyStale
         # Same trick as the host scripts: the auditor reports its own sha256 and
         # this matcher is the repository's, so a stale install pages.

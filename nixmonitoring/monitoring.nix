@@ -292,6 +292,91 @@
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
 
+  # 1b. Nightly all-clear digest (nixmonitoring/nightly-recap.py).
+  #
+  # 51 rules can page and none of them say "everything is fine", so silence is
+  # the only thing a healthy night produces -- and silence is also what a dead
+  # auditor or a deleted timer produces. This posts one message a night that has
+  # to earn a green dot by checking, which turns "no message" into a finding.
+  #
+  # It runs as its own user rather than DynamicUser because it needs the
+  # node-exporter group to publish metrics into the 2775 textfile directory, and
+  # unlike nixaudit the numeric uid is not referenced by a firewall rule, so it
+  # is left to the allocator instead of being pinned.
+  #
+  # PrivateNetwork is the part worth reading: this process talks to Prometheus,
+  # Loki and the bridge, all three of them on 127.0.0.1, so it is given a
+  # namespace with loopback and nothing else. It is the only unit here that
+  # holds the pager's path to the room, and it cannot be pointed anywhere else.
+  users.groups.nightly-recap = { };
+  users.users.nightly-recap = {
+    isSystemUser = true;
+    group = "nightly-recap";
+    extraGroups = [ "node-exporter" ];
+    home = "/var/empty";
+    description = "Nightly fleet digest";
+  };
+
+  systemd.services.nightly-recap = {
+    description = "Post the nightly fleet all-clear digest to the alerts room";
+    after = [ "matrix-bridge.service" "prometheus.service" "loki.service" ];
+    requires = [ "matrix-bridge.service" "prometheus.service" ];
+    # The timer decides when; wantedBy is deliberately absent so a boot does not
+    # post a digest about whatever the machine happened to do last.
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python3 ${./nightly-recap.py}";
+      User = "nightly-recap";
+      Group = "nightly-recap";
+      StateDirectory = "nightly-recap";
+      StateDirectoryMode = "0750";
+      ReadWritePaths = "/var/lib/node-exporter-textfile";
+      Environment = [
+        "PROM_URL=http://127.0.0.1:9090"
+        "LOKI_URL=http://127.0.0.1:3100"
+        "BRIDGE_URL=http://127.0.0.1:9099"
+        "TEXTFILE=/var/lib/node-exporter-textfile/recap.prom"
+        "STAMP=/var/lib/nightly-recap/last-post"
+      ];
+      PrivateNetwork = true;
+      CapabilityBoundingSet = "";
+      AmbientCapabilities = "";
+      LockPersonality = true;
+      NoNewPrivileges = true;
+      PrivateDevices = true;
+      PrivateTmp = true;
+      ProcSubset = "pid";
+      ProtectClock = true;
+      ProtectControlGroups = true;
+      ProtectHome = true;
+      ProtectHostname = true;
+      ProtectKernelLogs = true;
+      ProtectKernelModules = true;
+      ProtectKernelTunables = true;
+      ProtectSystem = "strict";
+      RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
+      RestrictNamespaces = true;
+      RestrictRealtime = true;
+      RestrictSUIDSGID = true;
+      SystemCallArchitectures = "native";
+      MemoryMax = "96M";
+      TasksMax = 32;
+      TimeoutStartSec = "5m";
+    };
+  };
+
+  systemd.timers.nightly-recap = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      # After the auditor: 02:00 plus up to 15 min of jitter plus its run time.
+      # The digest reports on the audit, so it goes second or it reports on
+      # yesterday.
+      OnCalendar = "02:45";
+      RandomizedDelaySec = "10m";
+      Persistent = true;
+    };
+  };
+
   # 1c. Blackbox exporter -- probes for endpoints with no exporter and no port
   # of their own to scrape.  A unit can be active, its UI serve 200 and its own
   # metrics look perfectly healthy while the thing it fronts is gone: that is

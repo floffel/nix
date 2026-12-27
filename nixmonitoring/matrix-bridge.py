@@ -58,13 +58,32 @@ MAX_ALERTS = 6
 BODY_LIMIT = 900
 
 # Matrix has no notification priorities, so severity becomes a prefix the eye
-# catches in a room list. The mention that actually triggers a push is added by
-# the hookshot hook (scratch/matrix-alerts-setup.sh), not here.
-CRITICAL_PREFIX = "\U0001f534 "
+# catches in a room list. The prefix is also a contract: the hookshot hook
+# (scratch/matrix-alerts-setup.sh) attaches m.mentions only to text containing
+# RED, and Element's "mentions only" setting turns that into the difference
+# between waking you up and waiting in the room. Three levels therefore buy a
+# real notification policy rather than decoration:
+#
+#   red    something is wrong now            -> mentions you, buzzes
+#   amber  something is worth a look         -> in the room, silent
+#   green  an explicit all-clear              -> in the room, silent
+#
+# Green is only ever produced by a sender that *asserts* all-clear (the nightly
+# recap, the watchdog's "backup OK"). Nothing coming out of Alertmanager can be
+# green: a message that arrived is a message about something not being fine.
+# That keeps a green dot meaningful -- it means someone checked, not that nobody
+# bothered -- and it is why the recap refuses to post green when its own checks
+# did not run.
+RED = "\U0001f534 "      # critical
+AMBER = "\U0001f7e1 "    # warning, or anything that deserves attention silently
+GREEN = "\U0001f7e2 "    # all-clear
+LEVELS = {"red": RED, "amber": AMBER, "yellow": AMBER, "green": GREEN}
+# Everything that reaches you with a mention, whatever a sender calls it.
+MENTIONED = ("high", "urgent", "5", "critical")
 
 
 def render(payload):
-    """Turn an Alertmanager webhook into (title, body, critical)."""
+    """Turn an Alertmanager webhook into (title, body, level)."""
     status = str(payload.get("status", "firing")).lower()
     alerts = payload.get("alerts") or []
 
@@ -74,12 +93,12 @@ def render(payload):
         title += " (%d alerts)" % len(alerts)
 
     lines = []
-    critical = False
+    level = "amber"
     for alert in alerts[:MAX_ALERTS]:
         labels = alert.get("labels") or {}
         annotations = alert.get("annotations") or {}
         if (labels.get("severity") or "") == "critical":
-            critical = True
+            level = "red"
         where = labels.get("instance") or labels.get("job") or ""
         summary = (annotations.get("summary") or labels.get("alertname") or "alert").strip()
         detail = (annotations.get("description") or "").strip().replace("\n", " ")
@@ -94,15 +113,18 @@ def render(payload):
     if len(alerts) > MAX_ALERTS:
         lines.append("- ... and %d more" % (len(alerts) - MAX_ALERTS))
 
-    return title, "\n".join(lines) or title, critical
+    return title, "\n".join(lines) or title, level
 
 
-def compose(title, body, critical):
-    """One markdown message. Hookshot renders markdown itself."""
+def compose(title, body, level):
+    """One markdown message. Hookshot renders markdown itself.
+
+    An unknown level falls back to amber rather than no prefix: a sender that
+    cannot say which light it means is not claiming all-clear, and the whole
+    value of green is that it is never accidental.
+    """
     text = "**%s**\n%s" % (title, body) if title else body
-    if critical:
-        text = CRITICAL_PREFIX + text
-    return text
+    return LEVELS.get(str(level).strip().lower(), AMBER) + text
 
 
 def publish(text):
@@ -153,12 +175,20 @@ class Handler(BaseHTTPRequestHandler):
             if payload.get("text"):
                 title = str(payload.get("title") or "")[:120]
                 body = str(payload["text"])[:2000]
-                # The watchdog sends priority=high for a failed backup; carry
-                # that over into the prefix so the two senders look the same.
-                critical = str(payload.get("priority") or "").strip() in ("high", "urgent", "5")
+                # `level` is honoured first. It exists because there are now
+                # three lights and `priority` can only express two states: the
+                # watchdog posts on success as well as on failure, and under the
+                # old scheme its "backup OK" arrived with no prefix at all,
+                # which read exactly like an unprefixed warning.
+                supplied = str(payload.get("level") or "").strip().lower()
+                if supplied in LEVELS:
+                    level = supplied
+                else:
+                    level = ("red" if str(payload.get("priority") or "").strip().lower()
+                             in MENTIONED else "amber")
             else:
-                title, body, critical = render(payload)
-            text = compose(title, body, critical)
+                title, body, level = render(payload)
+            text = compose(title, body, level)
         except Exception as exc:
             print("bad webhook payload: %s" % exc, file=sys.stderr, flush=True)
             return self.reply(400)

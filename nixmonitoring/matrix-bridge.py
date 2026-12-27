@@ -11,12 +11,13 @@ pages from the 2026-11-26 outage: Alertmanager's raw body arrives as several
 hundred characters of JSON on the receiving device, so the summarising has to
 happen before the network leaves the building.
 
-Standard library only, and no secret here: the webhook URL is a path on the
-service LAN, not a credential. Reading the room needs a Matrix login, so unlike
-the ntfy topic (where knowing the topic was knowing everything) this URL can
-live in the world-readable Nix store. Anyone on the service LAN can *send* a
-message into your alerts room; the worst case is spam, not disclosure. That is
-also why hookshot's listener binds the LAN address instead of 0.0.0.0.
+Standard library only, and no secret in this file. The secret is the URL it
+posts to: hookshot keys generic webhooks on a random hookId and treats that id
+as a bearer credential, so MATRIX_WEBHOOK_URL arrives from an env file under
+/var/lib/secrets and is not baked into the Nix store or this repo. Knowing the
+URL lets you write into the alerts room (spam, not disclosure), which is also
+why hookshot's listener binds the LAN address instead of 0.0.0.0 and why the
+room is read with a real Matrix login.
 
 Two payload shapes are accepted: an Alertmanager webhook (summarised by
 render()), and a direct {"text": ..., "title": ...} for callers that already

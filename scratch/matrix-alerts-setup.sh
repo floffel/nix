@@ -15,7 +15,9 @@
 #      registration file hookshot and Synapse already share;
 #   2. creates #alerts:minnecker.com (private, non-federated) and invites the
 #      alerting user, remembering the room ID under /var/lib/secrets/hookshot;
-#   3. writes the generic-webhook state event that turns POSTs into messages;
+#   3. mints the hookId, records it in the bot's room account data and only
+#      *then* writes the generic-webhook state event that turns POSTs into
+#      messages (see the hookId section below for why that order is required);
 #   4. proves the path end to end by posting a test and reading it back out of
 #      the room, because "the pager is configured" and "the pager delivered"
 #      are different claims and only the second one is worth anything.
@@ -34,7 +36,13 @@ ALERT_USER="${ALERT_USER:-@florian:${DOMAIN}}"
 HOOK="${HOOK:-alerts}"
 REG=${REG:-/var/lib/secrets/hookshot/registration.yaml}
 ROOMFILE=${ROOMFILE:-/var/lib/secrets/hookshot/alerts-room}
-WEBHOOK=${WEBHOOK:-http://10.20.20.19:9000/webhook/${HOOK}}
+HOOKIDFILE=${HOOKIDFILE:-/var/lib/secrets/hookshot/alerts-hookid}
+HOOK_HOST=${HOOK_HOST:-http://10.20.20.19:9000}
+# The hookId is a path segment, not the hook's name: hookshot serves
+# /webhook/<hookId> and looks the connection up by that id.  It is therefore a
+# bearer secret -- the hookshot source says so in as many words -- which is why
+# it lands in /var/lib/secrets and never in the Nix store or this repo.
+HOOKID_URL=""
 
 [ -r "$REG" ] || { echo "ERROR: no registration at $REG (run a switch first)"; exit 1; }
 AS=$(sed -n 's/^as_token:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$REG")
@@ -42,6 +50,9 @@ AS=$(sed -n 's/^as_token:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$REG")
 
 enc() { printf '%s' "$1" | sed -e 's/!/%21/g' -e 's/:/%3A/g' -e 's/@/%40/g'; }
 BOTQ=$(enc "$BOT")
+HOOK_EVT="uk.half-shot.matrix-hookshot.generic.hook"
+# The identity a generic hook actually posts as.
+HOOK_USER="@_webhooks_${HOOK}:${DOMAIN}"
 
 api() { # method path [json-body]
   local method=$1 path=$2 body=${3:-}
@@ -68,17 +79,19 @@ ROOM=""
 if [ -s "$ROOMFILE" ]; then
   ROOM=$(head -1 "$ROOMFILE" | tr -d '[:space:]')
   if [ -n "$ROOM" ]; then
-    if ! api GET "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/m.room.create" \
-        | grep -q '"creator"'; then
-      echo "Stored room $ROOM is gone; creating a new one."
-      ROOM=""
-    fi
+    # Liveness = "the room still answers".  Do not probe for a field: m.room.create
+    # used to carry "creator" and spec v1.2 dropped it, so a field test reports a
+    # healthy room as deleted and the next run then fails on the taken alias.
+    # M_NOT_FOUND is the only answer that means "gone".
+    PROBE=$(api GET "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/m.room.create")
+    case "$PROBE" in
+      *M_NOT_FOUND*) echo "Stored room $ROOM is gone; creating a new one." ; ROOM="" ;;
+      *) echo "room: reusing $ROOM" ;;
+    esac
   fi
 fi
 
-if [ -n "$ROOM" ]; then
-  echo "room: reusing $ROOM"
-else
+if [ -z "$ROOM" ]; then
   echo "room: creating #alerts:${DOMAIN}"
   RES=$(api POST /_matrix/client/v3/createRoom "{
     \"name\": \"Alerts\",
@@ -90,6 +103,19 @@ else
     \"creation_content\": {\"m.federate\": false}
   }")
   ROOM=$(printf '%s' "$RES" | sed -n 's/.*"room_id":"\([^"]*\)".*/\1/p')
+  if [ -z "$ROOM" ]; then
+    # The alias outliving the stored room id is the normal way to get here -- a
+    # room created by an earlier run, or by hand.  Follow the alias rather than
+    # inventing a second alerts room, because two alert rooms means alerts in
+    # whichever one nobody is looking at.
+    case "$RES" in
+      *M_ROOM_IN_USE*)
+        echo "alias #alerts:${DOMAIN} already points at a room; following it"
+        ROOM=$(api GET "/_matrix/client/v3/directory/room/$(enc "#alerts:${DOMAIN}")" \
+          | sed -n 's/.*"room_id":"\([^"]*\)".*/\1/p')
+        ;;
+    esac
+  fi
   [ -n "$ROOM" ] || { echo "ERROR: createRoom failed: $RES"; exit 1; }
   install -d -m 0750 -o root -g matrix-synapse "$(dirname "$ROOMFILE")"
   printf '%s\n' "$ROOM" > "$ROOMFILE"
@@ -104,6 +130,41 @@ api PUT "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/m.room.power_levels" \
 # Invite again if the room was recreated or the user was never let in.
 api POST "/_matrix/client/v3/rooms/$(enc "$ROOM")/invite" \
   '{"user_id":"'"$ALERT_USER"'"}' >/dev/null
+# Each generic hook posts as its own user, @_webhooks_<hook>:<domain>, not as
+# @hookshot.  Hookshot does invite it on demand, but the first POST after a room
+# is recreated then spends a round trip on "M_FORBIDDEN: You are not invited to
+# this room" before recovering.  Invite it here so the first alert of an
+# incident is the one that arrives, not the one that retries.
+api POST "/_matrix/client/v3/rooms/$(enc "$ROOM")/invite" \
+  '{"user_id":"'"$HOOK_USER"'"}' >/dev/null
+
+# ------------------------------------------------------------------ the id ---
+# A generic hook's id lives in the *bot's* room account data, as
+# { "<hookId>": "<stateKey>" }, and hookshot only ever mints one itself when
+# the state event came from a human.  Written by the appservice user, the
+# lookup refuses: "No hookId found ... Refusing to generate a hookId as it's
+# owned by us."  So we do what hookshot's own provisioning code does -- write
+# the account data first, then the state -- and keep the id in a file so the
+# webhook URL survives a re-run instead of silently changing under Alertmanager.
+if [ -s "$HOOKIDFILE" ]; then
+  HOOKID=$(head -1 "$HOOKIDFILE" | tr -d '[:space:]')
+  echo "hookId: reusing $(printf '%s' "$HOOKID" | cut -c1-8)..."
+else
+  HOOKID=$(cat /proc/sys/kernel/random/uuid)
+  install -d -m 0750 -o root -g matrix-synapse "$(dirname "$HOOKIDFILE")"
+  printf '%s\n' "$HOOKID" > "$HOOKIDFILE"
+  chmod 0640 "$HOOKIDFILE"
+  chown root:matrix-synapse "$HOOKIDFILE"
+  echo "hookId: minted $(printf '%s' "$HOOKID" | cut -c1-8)... (stored in $HOOKIDFILE)"
+fi
+HOOKID_URL="${HOOK_HOST}/webhook/${HOOKID}"
+
+RES=$(api PUT "/_matrix/client/v3/user/${BOTQ}/rooms/$(enc "$ROOM")/account_data/${HOOK_EVT}" \
+  "{\"${HOOKID}\":\"${HOOK}\"}")
+# Room account data writes answer with an empty object, so the only failure
+# signal is an errcode; grepping for a success marker would fail every time.
+printf '%s' "$RES" | grep -q '"errcode"' && { echo "ERROR: account data failed: $RES"; exit 1; }
+echo "hookId: recorded in the bot's room account data"
 
 # ------------------------------------------------------------------- the hook ---
 # Single-quoted JS on purpose: it goes into a JSON string verbatim, so double
@@ -115,29 +176,68 @@ api POST "/_matrix/client/v3/rooms/$(enc "$ROOM")/invite" \
 # room would fill up silently and nothing would ever wake anyone.
 TRANSFORM="var t = (data && typeof data.text === 'string' && data.text.length) ? data.text : JSON.stringify(data); result = { version: 'v2', msgtype: 'm.text', plain: t, mentions: { user_ids: ['"$ALERT_USER"'] }, hints: { showUrlPreviews: false } };"
 
-RES=$(api PUT "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/uk.half-shot.matrix-hookshot.generic.hook/${HOOK}" \
+RES=$(api PUT "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/${HOOK_EVT}/${HOOK}" \
   "{\"name\":\"${HOOK}\",\"includeHookBody\":false,\"waitForComplete\":false,\"transformationFunction\":\"${TRANSFORM}\"}")
 printf '%s' "$RES" | grep -q '"event_id"' || { echo "ERROR: hook state failed: $RES"; exit 1; }
 echo "hook: ${HOOK} written to room state"
 
 # ------------------------------------------------------- prove it delivered ---
-TEXT="pager path test from $(hostname) at $(date -Is) -- no action needed"
-CODE=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$WEBHOOK" \
-  -H 'Content-Type: application/json' --data "{\"text\":\"${TEXT}\"}" 2>&1)
-echo "webhook: POST $WEBHOOK -> HTTP $CODE"
+# One POST, one read back from the room.  Reading the room is the only proof
+# that counts: the webhook answers 202 as soon as it has queued the message,
+# so an HTTP 202 with nothing in the room is exactly what a broken pager looks
+# like from the outside.
+post_test() {
+  local text="pager path test from $(hostname) at $(date -Is) -- no action needed"
+  local code
+  code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$HOOKID_URL" \
+    -H 'Content-Type: application/json' --data "{\"text\":\"${text}\"}" 2>&1)
+  echo "webhook: POST -> HTTP $code"
+  sleep 3
+  # Matrix text messages carry the text in "body"; there is no "text" field,
+  # and hookshot's HTML goes in "formatted_body" (note the leading quote: it
+  # is what stops this matching the HTML copy).
+  LAST=$(api GET "/_matrix/client/v3/rooms/$(enc "$ROOM")/messages?dir=b&limit=5" \
+    | grep -o '"body":"[^"]*"' | head -1)
+  case "$LAST" in
+    *pager\ path\ test*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-sleep 3
-LAST=$(api GET "/_matrix/client/v3/rooms/$(enc "$ROOM")/messages?dir=b&limit=5" \
-  | grep -o '"text":"[^"]*"' | head -1)
-case "$LAST" in
-  *pager\ path\ test*) echo "delivered: $LAST" ;;
-  *) echo "WARNING: the test message is not the newest event in the room; last text seen: ${LAST:-none}"
-     echo "         check: journalctl -u matrix-hookshot -n 50"
-     exit 1 ;;
-esac
+if post_test; then
+  echo "delivered: $LAST"
+else
+  # A re-run writes the same state content as the run before it, and Synapse
+  # deduplicates identical state events -- same sender, same state_key, same
+  # content means the same event_id, so hookshot is never told about it.  The
+  # hook then looks configured and stays dead.  Restarting makes hookshot read
+  # the whole room state again, which is the supported way to pick that up.
+  echo "not delivered yet (last body: ${LAST:-none}); restarting hookshot to re-read room state"
+  systemctl restart matrix-hookshot
+  for _ in $(seq 1 40); do
+    [ "$(systemctl show -p ActiveState --value matrix-hookshot)" = active ] && break
+    sleep 1
+  done
+  sleep 3
+  if post_test; then
+    echo "delivered: $LAST"
+  else
+    echo "ERROR: still not delivering; last body seen: ${LAST:-none}"
+    echo "       check: journalctl -u matrix-hookshot -n 50"
+    exit 1
+  fi
+fi
 
 echo
 echo "Pager is live."
 echo "  room        : #alerts:${DOMAIN}  ($ROOM)"
-echo "  webhook URL : $WEBHOOK"
+echo "  webhook URL : $HOOKID_URL"
 echo "  payload     : {\"text\": \"...\"}  (markdown; anything else is JSON-stringified)"
+echo
+echo "The webhook URL is a secret (it is the only credential for posting)."
+echo "Install it on nixmonitoring as root:"
+echo "  install -d -m 0750 /var/lib/secrets/matrix-bridge"
+echo "  printf 'MATRIX_WEBHOOK_URL=%s\n' '$HOOKID_URL' \\"
+echo "    > /var/lib/secrets/matrix-bridge/webhook.env"
+echo "  chmod 0640 /var/lib/secrets/matrix-bridge/webhook.env"
+echo "  systemctl restart matrix-bridge"

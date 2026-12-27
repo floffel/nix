@@ -161,12 +161,20 @@
   # payload into one short markdown message.  The formatting survived the move
   # from ntfy because it was written against real pages, not imagined ones.
   #
-  # Nothing here holds a secret.  The webhook URL is a path on the service LAN;
-  # reading the room takes a Matrix login, so -- unlike the ntfy topic, where
-  # knowing the topic was knowing everything -- it can live in the
-  # world-readable Nix store.  Anything on the service LAN can send a message
-  # into the room, so the worst case is spam, which is also why hookshot binds
-  # the LAN address rather than 0.0.0.0.
+  # Alertmanager itself holds no secret here: its receiver points at loopback.
+  # The secret is on the next hop.  The webhook URL ends in a hookId, and
+  # hookshot treats that id as a bearer credential ("it acts as a bearer secret
+  # in the URL" -- Webhooks.js), so it cannot live in the world-readable Nix
+  # store or in this public repo.  It is generated on nixmatrix by
+  # scratch/matrix-alerts-setup.sh, stored in /var/lib/secrets/hookshot/
+  # alerts-hookid, and copied here as an env file.  systemd reads env files as
+  # root before dropping to the DynamicUser, so 0640 root:root is enough and
+  # the bridge never needs to read the file itself.
+  #
+  # What this means operationally: a fresh nixmonitoring does not page until
+  # that file exists.  The bridge refuses to start without MATRIX_WEBHOOK_URL,
+  # which is the loud version of the truth; the ntfy design could post to a
+  # stale topic and look healthy.
   systemd.services.matrix-bridge = {
     description = "Format Alertmanager webhooks as Matrix messages";
     after = [ "network-online.target" ];
@@ -174,15 +182,11 @@
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
       ExecStart = "${pkgs.python3}/bin/python3 ${./matrix-bridge.py}";
-      # The webhook is not a credential (see the comment above), so it can be
-      # a plain Environment= instead of an EnvironmentFile.
-      Environment = [
-        "MATRIX_WEBHOOK_URL=http://10.20.20.19:9000/webhook/alerts"
-        # Open to the service LAN (not loopback) so the Proxmox host's backup
-        # watchdog can page through this bridge; it binds 0.0.0.0 inside the
-        # container, and the container is only reachable from the LAN.
-        "BRIDGE_BIND=0.0.0.0"
-      ];
+      EnvironmentFile = "/var/lib/secrets/matrix-bridge/webhook.env";
+      # Open to the service LAN (not loopback) so the Proxmox host's backup
+      # watchdog can page through this bridge; it binds 0.0.0.0 inside the
+      # container, and the container is only reachable from the LAN.
+      Environment = [ "BRIDGE_BIND=0.0.0.0" ];
       DynamicUser = true;
       Restart = "always";
       RestartSec = "10s";

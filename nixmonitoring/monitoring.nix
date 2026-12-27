@@ -42,7 +42,14 @@
   # 1. Prometheus Metrics Storage
   services.prometheus = {
     enable = true;
-    listenAddress = "127.0.0.1";
+    # 0.0.0.0 plus the nftables table at the bottom of this file, not
+    # 127.0.0.1: nixaudit (CT118) has to read the fleet's metrics over HTTP,
+    # because nothing is shared into that container -- no mounts, no keys -- and
+    # that is the point of it. Prometheus itself has no authentication, so
+    # reachability is decided in the firewall rather than by assuming the
+    # container LAN is trustworthy. Loopback stays usable, which is what Grafana
+    # and the alerting config here depend on.
+    listenAddress = "0.0.0.0";
     port = 9090;
     # 90 days of metrics; size cap as a safety net. Increase the container
     # disk when the cap is reached (currently ~726 MB for 15 days).
@@ -627,4 +634,32 @@
     "L+ /var/lib/grafana/dashboards/ai-usage.json - - - - ${./dashboards/ai-usage.json}"
     "L+ /var/lib/grafana/dashboards/security.json - - - - ${./dashboards/security.json}"
   ];
+
+  # Who may ask Prometheus questions.
+  #
+  # The API is unauthenticated, so opening it on 0.0.0.0 for the auditor would
+  # otherwise hand every container the whole inventory of the fleet: hostnames,
+  # units, versions, disk layout, scrape targets. This table is additive -- the
+  # policy is accept and only port 9090 is touched, so nothing that works today
+  # can be broken by it (Loki on 3100 and node_exporter on 9100 stay as they
+  # are, and this container has no other firewall to conflict with).
+  #
+  # Two clients are allowed on purpose: the auditor and the hypervisor, which is
+  # where you are standing when you have to debug the auditor.
+  networking.nftables = {
+    enable = true;
+    ruleset = ''
+      table inet prom_api {
+        chain input {
+          type filter hook input priority filter; policy accept;
+
+          iifname "lo" accept
+
+          meta l4proto tcp tcp dport 9090 ip saddr { 10.20.20.28, 10.20.20.1 } accept
+          meta l4proto tcp tcp dport 9090 ip6 saddr { fd01::28, fd01::1 } accept
+          meta l4proto tcp tcp dport 9090 counter drop
+        }
+      }
+    '';
+  };
 }

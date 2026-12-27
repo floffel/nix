@@ -797,6 +797,28 @@ groups:
             nixaudit. A fleet with nobody reading it overnight is a fleet with
             nobody noticing overnight.
 
+      - alert: AuditorEgressOpen
+        # The confinement is what licenses this container to read log lines an
+        # attacker wrote in the first place, so it is probed nightly rather than
+        # assumed: audit.py tries to reach 1.1.1.1, which is not allowlisted, and
+        # exports 1 when that fails and 0 when it succeeds. Anything that drops
+        # the nftables ruleset -- a rebuild without the module, a uid that moved,
+        # a manual `nft flush` -- turns this on instead of quietly widening a box
+        # that has network egress and no shell.
+        expr: nixaudit_egress_blocked == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The audit container reached the open internet"
+          description: >-
+            nixaudit's nightly egress probe succeeded, so its output rule is not
+            in force. Read the top of the newest report in
+            /var/lib/nixaudit/reports/ on nixaudit and `nft list table inet
+            nixaudit_egress`. Treat the container as untrusted until it is fixed:
+            its prompt is built from attacker-writable log text.
+
+
       - alert: AuditFoundCritical
         # The only paging path the auditor has, and it is driven by the
         # deterministic checks in nixaudit/audit.py -- never by the language
@@ -834,7 +856,7 @@ groups:
         # Same trick as the host scripts: the auditor reports its own sha256 and
         # this matcher is the repository's, so a stale install pages.
         # Bump this hash in the same commit as nixaudit/audit.py.
-        expr: absent(nixaudit_script_info{sha256="62f50e42d1baf063c7d5b3bebe7f9c2b959c3433ded40b38d2a04d444ff2d1e4"})
+        expr: absent(nixaudit_script_info{sha256="3c58592cd8ce03d5aa67cde51011078a68be32cac004725eaf80f55d9ffca05e"})
         for: 2h
         labels:
           severity: warning

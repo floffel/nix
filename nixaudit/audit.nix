@@ -153,9 +153,18 @@ in
           meta skuid ${toString auditUid} ip daddr ${llmHost} tcp dport 8123 accept
 
           # Log before rejecting, not after: a reject terminates evaluation, so a
-          # log rule behind it never fires. An auditor blocked by its own
-          # firewall is itself a finding -- the run would still write a report and
-          # still export metrics -- and this line is the only trace it leaves.
+          # log rule behind it never fires. Worth knowing that this line is
+          # decorative in practice: inside an unprivileged container the prefix
+          # reaches neither the container's journal nor the hypervisor's dmesg
+          # (nf_log_syslog is not loaded and a guest cannot load it), so it was
+          # verified once by rule counters and never by a readable message.
+          # The proof that actually gets watched is the nightly probe in
+          # audit.py's check_egress_confinement and the nixaudit_egress_blocked
+          # metric it exports -- see AuditorEgressOpen in nixmonitoring.
+          #
+          # That probe aims at 1.1.1.1. Keep it out of this allowlist: an entry
+          # here would not fail the test loudly, it would flip it to "blocked is
+          # false", which the rule then reports as healthy confinement forever.
           meta skuid ${toString auditUid} counter log prefix "nixaudit-egress-drop: "
           meta skuid ${toString auditUid} counter reject
         }

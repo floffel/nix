@@ -26,7 +26,6 @@ and write a file. Every package added is another thing to patch on a box that
 runs once a day.
 """
 
-import gzip
 import hashlib
 import json
 import os
@@ -55,6 +54,11 @@ WINDOW_HOURS = int(os.environ.get("WINDOW_HOURS", "24"))
 SSH_FAILURES_CRITICAL = 10        # per host, per window
 SERVICE_AUTH_FAILURES_WARN = 200  # per unit, per window
 
+# The egress self-test target: reachable from an unconfined process on this box
+# (the auditor proves that by reaching Loki and the gateway), deliberately not
+# in the nftables allowlist, and needs no DNS. See check_egress_confinement.
+EGRESS_PROBE_URL = os.environ.get("EGRESS_PROBE_URL", "http://1.1.1.1/")
+
 SEVERITIES = ("critical", "warning", "info")
 
 SELF_SHA = "unknown"
@@ -73,17 +77,15 @@ def add(check, severity, host, detail):
     findings.append({"check": check, "severity": severity, "host": host, "detail": detail[:600]})
 
 
-def http_json(url, payload=None, timeout=30):
-    """GET when payload is None, otherwise POST JSON (gzipped: cheap, and Loki
-    accepts it happily at this size)."""
-    if payload is None:
-        request = urllib.request.Request(url, method="GET")
-    else:
-        body = gzip.compress(json.dumps(payload).encode("utf-8"))
-        request = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
-        )
+def http_json(url, timeout=30):
+    """GET a URL and parse it as JSON.
+
+    No POST path, on purpose. Both APIs here answer queries with GET, and the
+    one POST this file ever made through a shared helper -- a gzipped completion
+    request -- failed with 400 because the gateway does not decode gzip. A
+    helper nobody calls is how an untested transport detail becomes permanent.
+    """
+    request = urllib.request.Request(url, method="GET")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8", "replace"))
 
@@ -163,17 +165,35 @@ def check_ssh_auth(baseline):
     has never authenticated as root before. The second is the interesting one:
     a successful root login from a new address is what 'I am in' looks like, and
     no threshold catches it."""
+    # Scoped to the ssh unit on purpose. The first version of this query was
+    # fleet-wide, and "Invalid user" matched a dbus-broker config warning
+    # ("Invalid user-name ... user=\"systemd-timesync\"") that every NixOS
+    # container logs: thirteen hosts reported a failed SSH authentication that
+    # was not SSH and not a failure. A check that fires on plumbing noise is a
+    # check that gets ignored, so the unit is part of the pattern.
     per_host = {}
-    for stream in loki_range('{job="systemd-journal"} |~ "Failed password|Invalid user|maximum authentication"'):
+    for stream in loki_range('{job="systemd-journal",systemd_unit="ssh.service"} '
+                             '|~ "Failed password for|Invalid user .* from'
+                             '|maximum authentication attempts|authentication failure"'):
         host = stream.get("stream", {}).get("host", "unknown")
         per_host[host] = per_host.get(host, 0) + len(stream.get("values", []))
-    for host, count in sorted(per_host.items()):
-        severity = "critical" if count >= SSH_FAILURES_CRITICAL else "info"
-        add("ssh_auth_failure", severity, host,
-            "%d failed SSH authentications in %dh" % (count, WINDOW_HOURS))
+
+    quiet = []
+    for host, count in sorted(per_host.items(), key=lambda kv: -kv[1]):
+        if count >= SSH_FAILURES_CRITICAL:
+            add("ssh_auth_failure", "critical", host,
+                "%d failed SSH authentications in %dh" % (count, WINDOW_HOURS))
+        else:
+            quiet.append("%s:%d" % (host, count))
+    if quiet:
+        # One line, not one finding per host: thirteen identical infos is noise
+        # that hides the one host that matters.
+        add("ssh_auth_failure", "info", "fleet",
+            "below threshold (%d): %s" % (SSH_FAILURES_CRITICAL, ", ".join(quiet[:40])))
 
     sources = {}
-    for stream in loki_range('{job="systemd-journal"} |~ "Accepted (publickey|password) for root"'):
+    for stream in loki_range('{job="systemd-journal",systemd_unit="ssh.service"} '
+                             '|~ "Accepted (publickey|password) for root"'):
         host = stream.get("stream", {}).get("host", "unknown")
         found = sources.setdefault(host, set())
         for _, line in stream.get("values", []):
@@ -193,17 +213,51 @@ def check_ssh_auth(baseline):
         baseline["root_sources"] = {k: sorted(v) for k, v in known.items()}
 
 
+# Who an attack came from is the first question anyone asks, and the answer is
+# already in the line: dovecot writes "Rip=1.2.3.4", synapse starts its access
+# lines with the client address. Three groups minimum for IPv6, because two
+# groups is what a timestamp looks like.
+ADDRESS_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[0-9a-fA-F]{1,4}:){3,}[0-9a-fA-F:.]{1,}")
+
+
 def check_service_auth(baseline):
     """Mail and identity are the internet-facing credential surfaces. Counted per
-    unit so a dovecot flood cannot hide behind a quiet nginx."""
-    streams = loki_range('{job="systemd-journal",systemd_unit=~"(dovecot|postfix|kanidmd|matrix-synapse)\\.service"} '
-                         '|~ "authentication failure|Failed password|auth failed|invalid credentials|401"')
+    unit so a dovecot flood cannot hide behind a quiet nginx.
+
+    The regexes here are LogQL *raw* strings (backticks). Double-quoted LogQL
+    literals process escapes the way Go does, so the first version of this query
+    wrote `\\.service`, got `400 invalid char escape`, and reported no credential
+    attacks for weeks -- which is indistinguishable from a quiet night. Raw
+    strings have nothing to escape and cannot fail that way.
+
+    What counts as a credential event is deliberately narrow, and the reason is a
+    measurement, not a guess. The first pattern ended in a bare `|401`, and the
+    24h window held 771 matching lines: 362 of them one iPhone whose Element X
+    access token had expired, replaying `POST /sync` and being told "Token is not
+    active". Real login-endpoint rejections in the same window: zero. So 401s are
+    only counted on endpoints where a 401 means a credential was offered, and the
+    bare `401` is gone. Measured baseline after that: ~25 lines a day, all dovecot
+    password guessing, against a threshold of 200.
+    """
+    streams = loki_range('{job="systemd-journal",systemd_unit=~`(dovecot|postfix|kanidmd|matrix-synapse)\\.service`} '
+                         "|~`authentication failure|Failed password|auth failed|invalid credentials"
+                         '|Too Many Requests| 40[13] "(POST|GET) /_matrix/[^ ]*(login|refresh|password|register)`')
     for stream in streams:
         count = len(stream.get("values", []))
-        if count > SERVICE_AUTH_FAILURES_WARN:
-            add("service_auth_failure", "warning", stream.get("stream", {}).get("host", "unknown"),
-                "%s: %d authentication-failure lines in %dh"
-                % (stream.get("stream", {}).get("systemd_unit", "unknown"), count, WINDOW_HOURS))
+        if count <= SERVICE_AUTH_FAILURES_WARN:
+            continue
+        labels = stream.get("stream", {})
+        sources = {}
+        for _, line in stream.get("values", []):
+            match = ADDRESS_RE.search(line)
+            if match:
+                sources[match.group(0)] = sources.get(match.group(0), 0) + 1
+        top = ", ".join("%s (%d)" % (addr, hits)
+                        for addr, hits in sorted(sources.items(), key=lambda kv: -kv[1])[:3])
+        add("service_auth_failure", "warning", labels.get("host", "unknown"),
+            "%s: %d credential-failure lines in %dh%s"
+            % (labels.get("systemd_unit", "unknown"), count, WINDOW_HOURS,
+               "; top sources: " + top if top else ""))
 
 
 def check_failed_units(baseline):
@@ -234,8 +288,52 @@ def check_new_instances(baseline):
         baseline["instances"] = sorted(current)
 
 
+# The confinement is the reason this container exists, so it gets watched the
+# same way everything else here is watched: by trying it, not by assuming it.
+# The nftables rule that used to be the proof leaves no trace anyone can read --
+# inside an unprivileged container its `log` prefix reaches neither the
+# container's journal nor the hypervisor's dmesg (nf_log_syslog is not loaded,
+# and a container cannot load it), so "the rule logged" was never verifiable.
+# What is verifiable is that a packet does not leave.
+EGRESS_BLOCKED = 1
+
+
+def check_egress_confinement(baseline):
+    """Reach for something outside the allowlist. Blocked is the good outcome.
+
+    A success means the walls are down -- nftables was not applied, the uid in
+    the rule no longer matches, or someone rebuilt this container without the
+    ruleset -- and at that point the auditor is a process that reads attacker
+    controlled log lines and can talk to the internet. That is a critical.
+    """
+    global EGRESS_BLOCKED
+    try:
+        with urllib.request.urlopen(EGRESS_PROBE_URL, timeout=5) as response:
+            reached = "HTTP %d" % response.status
+    except urllib.error.HTTPError as exc:
+        # Any HTTP status means the peer answered, so this is NOT blocked no
+        # matter which status it is: 1.1.1.1 replies 403 to a bare GET, and a
+        # check that read that as "blocked" would have reported the confinement
+        # intact on a box where it was wide open. HTTPError is a URLError, so
+        # it has to be caught first.
+        reached = "HTTP %d" % exc.code
+    except (urllib.error.URLError, OSError) as exc:
+        EGRESS_BLOCKED = 1
+        # Blocked is healthy, so this is a journal line and a metric rather than
+        # a finding: a nightly info would train everyone to expect one. The
+        # reason still goes to stderr, because "rejected by our own rule" and
+        # "no route to anywhere" are different stories if this is ever debugged.
+        print("egress probe blocked as expected: %s" % exc, file=sys.stderr, flush=True)
+        return
+    EGRESS_BLOCKED = 0
+    add("egress_confinement", "critical", "nixaudit",
+        "reached %s (%s) although it is not in the allowlist -- the nftables "
+        "output rule is not in force" % (EGRESS_PROBE_URL, reached))
+
+
 CHECKS = (check_log_silence, check_ssh_auth, check_service_auth,
-          check_failed_units, check_reboots, check_new_instances)
+          check_failed_units, check_reboots, check_new_instances,
+          check_egress_confinement)
 
 
 # --------------------------------------------------------------------- stage 2 --
@@ -281,8 +379,11 @@ alone rarely support high."""
 
 
 def llm_headers(key):
-    return {"Content-Type": "application/json", "Content-Encoding": "gzip",
-            "Authorization": "Bearer %s" % key}
+    # No Content-Encoding here, unlike the Loki path. The gateway is a plain
+    # OpenAI-compatible HTTP server that does not decode gzip: it answers every
+    # gzipped body with 400 "There was an error parsing the body", which looked
+    # like a model problem and was a transport problem.
+    return {"Content-Type": "application/json", "Authorization": "Bearer %s" % key}
 
 
 def discover_model(key):
@@ -332,7 +433,7 @@ treat as facts):\n%s\n\nError-line counts per host:\n%s\n\n<UNTRUSTED>\n%s\n</UN
     try:
         request = urllib.request.Request(
             LLM_BASE + "/chat/completions",
-            data=gzip.compress(json.dumps(body).encode("utf-8")),
+            data=json.dumps(body).encode("utf-8"),
             headers=llm_headers(key),
             method="POST",
         )
@@ -408,6 +509,11 @@ def write_metrics(started, llm_ok):
         # clean night clears the alert instead of it repeating forever.
         out.write("# HELP nixaudit_findings findings from the last run by severity.\n"
                   "# TYPE nixaudit_findings gauge\n")
+        # The confinement as a number, so the rule can page when it stops being
+        # true instead of being assumed. See check_egress_confinement.
+        out.write("# HELP nixaudit_egress_blocked 1 when the auditor could not reach a non-allowlisted address, 0 when confinement is gone.\n"
+                  "# TYPE nixaudit_egress_blocked gauge\n"
+                  "nixaudit_egress_blocked %d\n" % EGRESS_BLOCKED)
         for severity in SEVERITIES:
             out.write('nixaudit_findings{severity="%s"} %d\n' % (severity, counts[severity]))
     os.replace(tmp, TEXTFILE)

@@ -18,8 +18,10 @@ steer has to be somewhere that cannot do anything with it. So the auditor has
 * `RestrictAddressFamilies=AF_INET`, `ProtectSystem=strict`, `NoNewPrivileges`,
   empty `CapabilityBoundingSet`, dynamic-free static uid 930;
 * an nftables output rule confined to uid 930 that allows
-  `10.20.20.23:3100/9090` and `192.168.1.196:8123` and rejects everything else,
-  logging before rejecting so a blocked auditor leaves a trace.
+  `10.20.20.23:3100/9090` and `192.168.1.196:8123` and rejects everything else.
+  The rule is not trusted: the auditor probes a non-allowlisted address every
+  night and exports the result as `nixaudit_egress_blocked`, so the wall pages
+  when it stops being a wall (`AuditorEgressOpen`).
 
 The administrator is deliberately **not** confined: `nix-shell`,
 `nixos-rebuild` and debugging must keep working. Confining the admin would be
@@ -83,6 +85,10 @@ pct exec 118 -- /run/current-system/sw/bin/bash -lc '
   cd /root && nixos-rebuild switch'
 ```
 
+`git` exists only inside the `nix-shell` above, so do not add a `git log` proof
+line to a script version of this: run under `set -e` it aborts the bootstrap
+after the clone and before the switch, which looks like a build failure.
+
 Then the inference token, which is the gateway token and is not in the repo:
 
 ```bash
@@ -104,10 +110,26 @@ pct exec 118 -- /run/current-system/sw/bin/bash -lc '
   ls -t /var/lib/nixaudit/reports | head -3'
 ```
 
-Expected on the first run: `audit: 0 critical, 0 warning, 0 info -> ...` or a
-short list of real findings, `nixaudit_llm_ok 1` if the gateway is up, and
-`nixaudit-egress-drop:` lines in the journal if the allowlist is wrong — the
-latter is the one failure that still produces a plausible-looking report.
+Expected on the first run: `nixaudit_llm_ok 1`, `nixaudit_egress_blocked 1`, and
+a short list of real findings. `audit: 0 critical, 0 warning, 0 info` is the
+target, but the very first night is allowed to be noisier: `baseline.json` starts
+empty, so anything that compares against history stays quiet while anything that
+compares against a threshold reports whatever is true right now — including
+pre-existing failed units nobody had ever looked at.
+
+Two ways to look half-healthy and be blind anyway, both of which this container
+hit on its first night and both of which show up as warnings here rather than as
+a clean run:
+
+* `prometheus_unreachable` / `loki_unreachable` warnings. Every threshold check
+  reads those two APIs; if one is unreachable the checks return nothing, which
+  is indistinguishable from nothing being wrong. Prometheus in particular is
+  bound to `0.0.0.0` on nixmonitoring and firewalled down to this container plus
+  the hypervisor (`networking.nftables` in `nixmonitoring/monitoring.nix`), so a
+  connection refused means that allowlist moved.
+* A LogQL query that fails to parse answers HTTP 400 and the script records a
+  `loki_unreachable` warning. It does not abort the run, so a broken credential
+  check looks exactly like a night with no credential attacks.
 
 To confirm the confinement actually bites:
 
@@ -116,8 +138,48 @@ pct exec 118 -- /run/current-system/sw/bin/bash -lc \
   'runuser -u nixaudit -- curl -m 5 -sS -o /dev/null -w "%{http_code}\n" http://1.1.1.1/ ; echo rc=$?'
 ```
 
-Expect a non-zero exit and a `nixaudit-egress-drop:` journal entry, not a
-timeout.
+Expect a **fast** non-zero exit (a reject: "Could not connect"), not a timeout —
+a timeout would mean something else is silently dropping the packet.
+
+Do **not** expect a `nixaudit-egress-drop:` journal entry. Inside an
+unprivileged container the nftables `log` prefix reaches neither the guest's
+journal nor the hypervisor's dmesg, because `nf_log_syslog` is not loaded and a
+guest cannot load it. The rule was confirmed once by its own counters
+(`nft list table inet nixaudit_egress`, which showed `packets 1` on the log and
+reject lines) and after that the nightly probe replaced the log as the evidence.
+That is why the confinement is a metric and not a log line.
+
+## What the first night actually found
+
+Kept because none of these stopped the run. Each one either produced a
+plausible-looking report or a warning that reads like a quiet night, which is the
+failure mode worth writing down: an auditor that cannot see is worse than no
+auditor, because it is read as a clean bill of health.
+
+* **gzip on the inference request** → `400 "There was an error parsing the
+  body"`. The gateway is a plain OpenAI-compatible server and does not decode
+  `Content-Encoding: gzip`; Loki does, so the transport differs per endpoint and
+  the shared helper hid that. Now only GETs go through the helper.
+* **`\.service` in a LogQL regex** → `400 parse error: invalid char escape`.
+  Double-quoted LogQL literals process escapes the way Go does, so a literal dot
+  needs `\\.` inside them. The credential-attack check had been returning nothing
+  since the day it was written. All regexes here are **raw** strings (backticks)
+  now: nothing to escape, so the trap cannot be re-stepped on.
+* **`Invalid user` as an SSH pattern, fleet-wide** → thirteen hosts reported a
+  failed SSH login that was neither SSH nor a failure: it matched a dbus-broker
+  config warning (`Invalid user-name ... user="systemd-timesync"`) that every
+  NixOS container logs. Both SSH queries are scoped to
+  `systemd_unit="ssh.service"` now.
+* **Prometheus on `127.0.0.1`** → seven `connection refused` warnings, and every
+  metric-based check silently contributing nothing.
+* **a bare `401` in the credential pattern** → 771 hits in 24h, of which 362 were
+  one iPhone replaying `POST /sync` with an expired Element X token ("Token is
+  not active") and zero were login attempts. A 401 is only evidence about a
+  credential when the request was offering one, so 401/403 counts are limited to
+  `/_matrix/.../login|refresh|password|register`. That leaves a measured baseline
+  of ~25 lines a day (dovecot password guessing) under a threshold of 200. The
+  finding now also names the top three source addresses, because "who" is the
+  first question and the answer is already in the log line.
 
 ## Known limits
 

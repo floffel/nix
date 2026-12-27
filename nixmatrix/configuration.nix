@@ -7,6 +7,7 @@
     ../hosts.nix
     ./synapse.nix
     ./mas.nix
+    ./hookshot.nix
   ];
 
   # Networking

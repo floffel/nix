@@ -119,6 +119,17 @@
           }
         ];
       }
+      # matrix-hookshot on nixmatrix.  Scraped so that a dead pager is a
+      # metric and not a surprise: PrometheusTargetDown covers the container
+      # going away, and the webhook counters here cover "up but not delivering".
+      {
+        job_name = "hookshot";
+        static_configs = [
+          {
+            targets = [ "10.20.20.19:9001" ];
+          }
+        ];
+      }
       # CrowdSec agent/LAPI metrics (nginx for now; mail added when deployed).
       {
         job_name = "crowdsec";
@@ -133,70 +144,49 @@
 
   # 1b. Alertmanager -- the only egress for alerts.
   #
-  # Paging goes out-of-band to ntfy on purpose: the 2026-11-26 outage took
-  # nixmail itself down, so an e-mail receiver could not have delivered the
-  # page about itself, and Matrix sits on the same pool as the component that
-  # failed.
+  # Paging goes to Matrix through hookshot (nixmatrix/hookshot.nix): an
+  # appservice of our own Synapse that turns a POST into a message in
+  # #alerts:minnecker.com.  Two earlier designs both failed for a reason worth
+  # keeping in mind.  Mail is on the same box as the alerting stack, so the
+  # 2026-11-26 outage took down the very service that would have had to report
+  # it.  ntfy.sh fixed the out-of-band problem but put every alert body on a
+  # third-party server for 12 hours, with an unguessable topic as the only
+  # secret.  Matrix keeps the content here; what it does not add is off-site
+  # redundancy -- if this machine is down, so is the pager, and that is the
+  # accepted trade.
   #
-  # The topic lives in /var/lib/secrets/alertmanager/ntfy.env (write-once,
-  # same pattern as grafana-secrets below) and is read only by the bridge
-  # below, so it never appears in the world-readable Nix store. To find your
-  # topic, read that file on this container and subscribe to
-  # https://ntfy.sh/<topic>.
+  # Alertmanager has no Matrix receiver, so a small formatter sits in front of
+  # the webhook (nixmonitoring/matrix-bridge.py): Alertmanager uses its
+  # documented webhook_configs against loopback, and the bridge turns the
+  # payload into one short markdown message.  The formatting survived the move
+  # from ntfy because it was written against real pages, not imagined ones.
   #
-  # ntfy has no Alertmanager integration: the `ntfy_configs` field an earlier
-  # revision of this file used does not exist in Alertmanager 0.31.1 (amtool
-  # check-config rejects it with "field ntfy_configs not found", and the binary
-  # contains no ntfy receiver at all). Posting straight at ntfy does deliver,
-  # but ntfy publishes the body verbatim -- a Slack payload or an Alertmanager
-  # webhook body arrives as several hundred characters of JSON on a phone,
-  # which was measured against ntfy.sh rather than assumed. So a small
-  # formatter sits in front of it: Alertmanager uses its documented
-  # webhook_configs, the bridge turns the payload into one short message with
-  # a title, a priority and an emoji tag.
-  systemd.services.alertmanager-secrets = {
-    description = "Provision the ntfy topic used for alert paging";
-    wantedBy = [ "multi-user.target" ];
-    before = [ "alertmanager.service" "ntfy-bridge.service" ];
-    path = [ pkgs.openssl pkgs.coreutils ];
-    script = ''
-      d=/var/lib/secrets/alertmanager
-      mkdir -p "$d"
-      if [ ! -s "$d/ntfy.env" ]; then
-        echo "Generating $d/ntfy.env"
-        printf 'NTFY_TOPIC=%s\n' "$(openssl rand -hex 16)" > "$d/ntfy.env"
-      fi
-      # root-only: systemd reads EnvironmentFile= as root before it drops
-      # privileges, so the dynamic alertmanager user never needs read access
-      # and the topic never appears in the world-readable Nix store.
-      chown root:root "$d/ntfy.env"
-      chmod 600 "$d/ntfy.env"
-    '';
-    serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-    };
-  };
-
-  # Alertmanager -> ntfy formatter (see nixmonitoring/ntfy-bridge.py).
-  systemd.services.ntfy-bridge = {
-    description = "Format Alertmanager webhooks as ntfy notifications";
-    after = [ "network-online.target" "alertmanager-secrets.service" ];
+  # Nothing here holds a secret.  The webhook URL is a path on the service LAN;
+  # reading the room takes a Matrix login, so -- unlike the ntfy topic, where
+  # knowing the topic was knowing everything -- it can live in the
+  # world-readable Nix store.  Anything on the service LAN can send a message
+  # into the room, so the worst case is spam, which is also why hookshot binds
+  # the LAN address rather than 0.0.0.0.
+  systemd.services.matrix-bridge = {
+    description = "Format Alertmanager webhooks as Matrix messages";
+    after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      ExecStart = "${pkgs.python3}/bin/python3 ${./ntfy-bridge.py}";
-      # Read by systemd as root before privileges are dropped.
-      EnvironmentFile = "/var/lib/secrets/alertmanager/ntfy.env";
-      # Open to the service LAN (not loopback) so the Proxmox host's backup
-      # watchdog can page through this bridge. See the header comment in
-      # ntfy-bridge.py for why that is a safe trade: the bridge can publish to
-      # your topic but exposes no secret and reads nothing.
-      Environment = [ "NTFY_BRIDGE_BIND=0.0.0.0" ];
+      ExecStart = "${pkgs.python3}/bin/python3 ${./matrix-bridge.py}";
+      # The webhook is not a credential (see the comment above), so it can be
+      # a plain Environment= instead of an EnvironmentFile.
+      Environment = [
+        "MATRIX_WEBHOOK_URL=http://10.20.20.19:9000/webhook/alerts"
+        # Open to the service LAN (not loopback) so the Proxmox host's backup
+        # watchdog can page through this bridge; it binds 0.0.0.0 inside the
+        # container, and the container is only reachable from the LAN.
+        "BRIDGE_BIND=0.0.0.0"
+      ];
       DynamicUser = true;
       Restart = "always";
       RestartSec = "10s";
-      StateDirectory = "ntfy-bridge";
+      StateDirectory = "matrix-bridge";
       CapabilityBoundingSet = "";
       LockPersonality = true;
       NoNewPrivileges = true;
@@ -228,7 +218,7 @@
   # services.prometheus.*. Alertmanager also has to start after the bridge, or
   # the first alerts after a boot are dropped with "connection refused".
   systemd.services.alertmanager = lib.mkIf config.services.prometheus.alertmanager.enable {
-    after = [ "ntfy-bridge.service" ];
+    after = [ "matrix-bridge.service" ];
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
   };
 
@@ -237,7 +227,7 @@
     listenAddress = "127.0.0.1";
     configuration = {
       route = {
-        receiver = "ntfy";
+        receiver = "matrix";
         group_by = [ "alertname" ];
         group_wait = "30s";
         group_interval = "5m";
@@ -248,9 +238,9 @@
       };
       receivers = [
         {
-          name = "ntfy";
-          # The bridge is what knows about ntfy; Alertmanager only ever sees a
-          # loopback URL, so this receiver holds no secret and needs no
+          name = "matrix";
+          # The bridge is what knows about Matrix; Alertmanager only ever sees
+          # a loopback URL, so this receiver holds no secret and needs no
           # substitution.
           webhook_configs = [
             {

@@ -139,7 +139,11 @@ EOF
         }
         {
           port = metricsPort;
-          bindAddress = "127.0.0.1";
+          # Bound to the LAN address, not loopback, so nixmonitoring can scrape
+          # it: a pager nobody monitors is how the ntfy path spent four months
+          # having never delivered a message.  PrometheusTargetDown then covers
+          # hookshot dying without any new rule.
+          bindAddress = matrixIp;
           resources = [ "metrics" ];
         }
       ];

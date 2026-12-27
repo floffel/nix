@@ -29,16 +29,19 @@ MAX_RUNTIME_SEC=$((5 * 3600))
 # Runs are daily, so 26 h without a success means the last one was skipped.
 STALE_AFTER_SEC=$((26 * 3600))
 
-# Paging. Pages go through the ntfy bridge on nixmonitoring, which holds the
-# topic -- this script needs no secret of its own.
+# Paging. Pages go through the Matrix bridge on nixmonitoring, which holds the
+# webhook URL -- this script needs no secret of its own.  It still speaks the
+# direct {"text","title","priority"} shape rather than an Alertmanager body.
 #
 # The host IS scraped by Prometheus now (node_exporter on vmbr1, plus the
 # px_backup_* metrics written by px-host-metrics.sh), so this direct page is
-# deliberately redundant: the alerting path it duplicates needs Prometheus,
-# Alertmanager, the bridge and nixmonitoring itself to all be healthy, and
-# 2026-11-26 was exactly a case where the monitoring host sat on the storage
-# that was failing. A watchdog that pages on its own still fires when the
-# monitoring stack is the thing that is broken.
+# deliberately redundant.  The path it duplicates needs Prometheus,
+# Alertmanager, the bridge and nixmonitoring to all be healthy, and 2026-11-26
+# was exactly a case where the monitoring host sat on the storage that was
+# failing, so a watchdog that pages on its own still fires when the monitoring
+# stack is the broken part.  (It no longer reaches a different *machine*: since
+# paging moved to our own Matrix, both paths end on this host. The off-site
+# property belonged to ntfy.sh and was traded for keeping alert content here.)
 #
 # A failed notification is logged and never changes the verdict, because a
 # watchdog that dies while reporting is worse than one that only writes files.

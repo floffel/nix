@@ -23,7 +23,9 @@
 #     verdict=RUNNING.  Destroying an old snapshot cannot disturb a backup that
 #     reads a newer one, but a prune that overlaps the nightly run is a prune
 #     whose numbers nobody can trust, and it is not worth the argument.
-#     STATUS=/root/upgrade/status KEEP_RUNNING=0 overrides it deliberately.
+#     Two signals are consulted, in this order: the px-s3-backup unit state
+#     (authoritative) and the watchdog's status line (a 15-minute sample).
+#     STATUS=... KEEP_RUNNING=0 overrides the guard deliberately.
 #
 # This is not the only copy of anything: px-s3-backup.sh streams every guest
 # into the Garage bucket nightly, and the age floor keeps a local margin on top
@@ -84,11 +86,48 @@ TOTAL_REPORTED=0
 STATUS=${STATUS:-/root/upgrade/status}
 KEEP_RUNNING=${KEEP_RUNNING:-1}
 
-if [ "$RUN" = 1 ] && [ "$KEEP_RUNNING" = 1 ] && [ -r "$STATUS" ]; then
+# Whether the nightly run is in flight, from the only two signals available.
+#
+# The unit comes first because it is authoritative. The watchdog file is a
+# 15-minute sample, and that ordering cost a whole night on 2026-12-27: the
+# backup unit exited at 04:30, the file still said verdict=RUNNING
+# (checked=04:26, guests_done=18), so both the timer and a job that had been
+# waiting for the unit to finish declined, six pages went out overnight about
+# 132 GiB of snapshots, and nothing was reclaimed until a human ran the pass at
+# 10:20. A stale "RUNNING" is not a running backup.
+unit_state=$(systemctl show -p ActiveState --value px-s3-backup.service 2>/dev/null)
+have_unit=0
+backup_running=0
+case "$unit_state" in
+  active|activating|reloading) backup_running=1; have_unit=1 ;;
+  inactive|failed) have_unit=1 ;;
+esac
+
+file_running=0
+have_file=0
+if [ -r "$STATUS" ]; then
+  have_file=1
   if grep -q 'verdict=RUNNING' "$STATUS" 2>/dev/null; then
-    echo "DECLINED: the nightly backup is running ($(cat "$STATUS"))"
+    checked=$(sed -n 's/.*checked=\([^ ]*\).*/\1/p' "$STATUS" 2>/dev/null | head -1)
+    ce=$(date -d "$checked" +%s 2>/dev/null)
+    # Younger than two watchdog passes: believe it. Older: the watchdog has not
+    # caught up with a run that already ended.
+    if [ -n "$ce" ] && [ $(( NOW - ce )) -lt 1800 ]; then file_running=1; fi
+  fi
+fi
+
+if [ "$RUN" = 1 ] && [ "$KEEP_RUNNING" = 1 ]; then
+  if [ "$backup_running" = 1 ] || [ "$file_running" = 1 ]; then
+    echo "DECLINED: the nightly backup is running (unit=$unit_state status=$(cat "$STATUS" 2>/dev/null))"
     echo "Nothing destroyed. This is the guard working; the next timer tick"
     echo "tries again, and KEEP_RUNNING=0 overrides it deliberately."
+    exit 0
+  fi
+  if [ "$have_unit" = 0 ] && [ "$have_file" = 0 ]; then
+    # "Cannot tell" must never read as "safe to destroy".
+    echo "DECLINED: can neither query px-s3-backup.service nor read $STATUS"
+    echo "Nothing destroyed. Run this on the Proxmox host, or pass KEEP_RUNNING=0"
+    echo "once you have confirmed no backup is running."
     exit 0
   fi
 fi

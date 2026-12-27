@@ -185,9 +185,15 @@ groups:
         # down for half a night while every rule stayed green. These units are
         # the ones whose absence is an outage, so "not running" is itself the
         # pageable condition.
+        #
+        # The four paging units belong here for the same reason they were the
+        # last thing anyone thought to check on 2026-11-26. alertmanager was in
+        # fact the unit that failed that night, and a stopped matrix-bridge,
+        # hookshot or synapse means every rule in this file still evaluates
+        # happily while no message reaches a phone.
         expr: >-
           node_systemd_unit_state{job="node",state="inactive",
-          name=~"forgejo.service|postgresql.service|dovecot.service|postfix.service|nginx.service|kanidmd.service|open-webui.service|wiki-js.service|jicofo.service|jitsi-videobridge2.service|redis-nextcloud.service|redis-paperless.service|redis-rspamd.service|crowdsec-firewall-bouncer.service"} == 1
+          name=~"forgejo.service|postgresql.service|dovecot.service|postfix.service|nginx.service|kanidmd.service|open-webui.service|wiki-js.service|jicofo.service|jitsi-videobridge2.service|redis-nextcloud.service|redis-paperless.service|redis-rspamd.service|crowdsec-firewall-bouncer.service|alertmanager.service|matrix-bridge.service|matrix-hookshot.service|matrix-synapse.service"} == 1
         for: 5m
         labels:
           severity: critical
@@ -247,6 +253,44 @@ groups:
           description: >-
             Either nixmail is down or its health exporter stopped emitting the
             completion timestamp; both mean mail is unmonitored.
+
+      - alert: PagerHookMissing
+        # The pager is what makes every other rule in this file worth having,
+        # so it is watched rather than trusted. PrometheusTargetDown covers
+        # hookshot being unreachable, but not this: hookshot serves metrics
+        # happily with zero connections, which is exactly what a deleted alerts
+        # room or a rolled-back hook state event looks like from the outside.
+        # Every alert after that point is delivered into nowhere and nothing
+        # complains -- the same silent-pager failure the ntfy topic had for
+        # four months, just with more steps.
+        expr: hookshot_connections == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "matrix-hookshot has no active webhook connections"
+          description: >-
+            The #alerts:minnecker.com hook is gone or hookshot cannot see it,
+            so alerts are being accepted and dropped. Re-run
+            scratch/matrix-alerts-setup.sh on nixmatrix: it is idempotent and
+            does not exit until it has read a test message back out of the room.
+
+      - alert: PagerDeliveryFailing
+        # hookshot answers 202 as soon as a webhook POST is queued, so the
+        # caller sees success even when the message never reaches the room.
+        # This counter is the only place that later failure is recorded. A
+        # 30m window with for: 15m means one transient rejection does not page,
+        # but a hook that keeps refusing messages does.
+        expr: increase(hookshot_connection_event_failed[30m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "matrix-hookshot failed to process {{ $value | humanize }} webhook events in 30m"
+          description: >-
+            Alerts are being accepted but not delivered. Check
+            journalctl -u matrix-hookshot on nixmatrix for the room and event
+            type, then re-run scratch/matrix-alerts-setup.sh.
 
   - name: mail
     rules:

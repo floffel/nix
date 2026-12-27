@@ -130,6 +130,54 @@
           }
         ];
       }
+      # End-to-end probes of things that have no exporter and whose absence is
+      # silent.  A unit can be active, its port open and its UI serving 200
+      # while the thing it fronts is gone: that is how the LLM backend behind
+      # ai.minnecker.com sat unreachable from 2026-12-03 to 2026-12-27 with
+      # open-webui logging a connection error on every request and every rule
+      # in prometheus-alerts.yml green.  Nothing here measured the request path.
+      #
+      # The probe answers "is anything listening and answering HTTP", not "is
+      # the answer correct" -- see the valid_status_codes note below.
+      {
+        job_name = "blackbox";
+        metrics_path = "/probe";
+        params = {
+          module = [ "http_endpoint" ];
+        };
+        static_configs = [
+          {
+            # The model server behind ai.minnecker.com (Open WebUI's
+            # OPENAI_API_BASE_URL) and kie.minnecker.com.  It sits behind the
+            # WireGuard tunnel, so "closed" here also covers the tunnel being
+            # down -- either way, no completions.
+            targets = [ "http://192.168.1.196:8123/v1/models" ];
+            labels = {
+              instance = "llm-backend";
+            };
+          }
+          {
+            # Loki has no exporter and no scrape of its own.  If it stops
+            # accepting writes, every container keeps shipping logs into a
+            # black hole and the first hint is a gap in a query three weeks
+            # later -- which is exactly when an audit wants those logs.
+            targets = [ "http://127.0.0.1:3100/ready" ];
+            labels = {
+              instance = "loki";
+            };
+          }
+        ];
+        relabel_configs = [
+          {
+            source_labels = [ "__address__" ];
+            target_label = "__param_target";
+          }
+          {
+            target_label = "__address__";
+            replacement = "127.0.0.1:9115";
+          }
+        ];
+      }
       # CrowdSec agent/LAPI metrics (nginx for now; mail added when deployed).
       {
         job_name = "crowdsec";
@@ -175,6 +223,12 @@
   # that file exists.  The bridge refuses to start without MATRIX_WEBHOOK_URL,
   # which is the loud version of the truth; the ntfy design could post to a
   # stale topic and look healthy.
+  #
+  # The same file carries PAGER_TOKEN, the shared secret remote senders must
+  # present (the Proxmox watchdog today).  Loopback is exempt from the check --
+  # Alertmanager could only satisfy it with a second copy of the token, and
+  # anything already inside this container can read the webhook URL out of this
+  # process's environment anyway.  See nixmonitoring/matrix-bridge.py.
   systemd.services.matrix-bridge = {
     description = "Format Alertmanager webhooks as Matrix messages";
     after = [ "network-online.target" ];
@@ -224,6 +278,34 @@
   systemd.services.alertmanager = lib.mkIf config.services.prometheus.alertmanager.enable {
     after = [ "matrix-bridge.service" ];
     unitConfig.StartLimitIntervalSec = lib.mkForce 0;
+  };
+
+  # 1c. Blackbox exporter -- probes for endpoints with no exporter and no port
+  # of their own to scrape.  A unit can be active, its UI serve 200 and its own
+  # metrics look perfectly healthy while the thing it fronts is gone: that is
+  # how the LLM backend behind ai.minnecker.com sat unreachable from
+  # 2026-12-03 to 2026-12-27, open-webui logging a connection error on every
+  # request, with every rule in prometheus-alerts.yml green the whole time.
+  #
+  # valid_status_codes accepts 401/403/404 as well as 2xx on purpose.  The
+  # question is "is anything listening and answering HTTP"; the LLM endpoint
+  # answers 401 without a token, so a strict 2xx rule would page for a healthy
+  # backend and teach everyone to ignore the alert.  Refused or timed out is
+  # what probe_success == 0 means here.
+  services.prometheus.exporters.blackbox = {
+    enable = true;
+    listenAddress = "127.0.0.1";
+    bindPort = 9115;
+    configFile = pkgs.writeText "blackbox.yml" ''
+      modules:
+        http_endpoint:
+          prober: http
+          timeout: 15s
+          http:
+            valid_status_codes: [200, 204, 301, 302, 401, 403, 404]
+            preferred_ip_protocol: ip4
+            follow_redirects: false
+    '';
   };
 
   services.prometheus.alertmanager = {

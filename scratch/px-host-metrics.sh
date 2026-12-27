@@ -60,6 +60,34 @@ esac
 printf '# HELP px_host_metrics_script_info sha256 of the running copy of this script; missing means the installed copy is older than the version that reports itself.\n# TYPE px_host_metrics_script_info gauge\n' >>"$TMP"
 emit "px_host_metrics_script_info{sha256=\"$self\"} 1"
 
+# Which copy of the BACKUP WATCHDOG is installed.  Same reasoning as above, one
+# step further out: the sampler can report its own hash all day while the
+# script it is supposed to be reporting about is stale, and the watchdog is the
+# one that decides whether the nightly restic run gets believed.  The expected
+# hash lives in prometheus-alerts.yml as a label matcher, so forgetting to
+# reinstall after a repository change is an alert rather than a rumour -- bump
+# both in the same commit.
+WATCH=${WATCH:-/root/upgrade/05-backup-watch.sh}
+wsha=$(sha256sum "$WATCH" 2>/dev/null | awk '{print $1}')
+case "${wsha:-}" in
+  ''|*[!0-9a-f]*) wsha="unknown" ;;
+esac
+printf '# HELP px_backup_watch_script_info sha256 of the installed backup watchdog; missing means the sampler is older than the version that reports it.\n# TYPE px_backup_watch_script_info gauge\n' >>"$TMP"
+emit "px_backup_watch_script_info{sha256=\"$wsha\"} 1"
+
+# Can the watchdog actually page?  It logs a failed notification and carries on
+# by design -- a watchdog that dies while reporting is worse than one that only
+# writes files -- so nothing else in this fleet would notice a pager that has
+# been returning 401 for a week.  The marker file is written by the watchdog
+# itself and removed on the next successful notification.
+NOTIFY_FAIL=${NOTIFY_FAIL:-/root/upgrade/.watch-state/notify-fail}
+printf '# HELP px_backup_watch_notify_ok 1 when the watchdog last reached the pager, 0 when its last notification failed.\n# TYPE px_backup_watch_notify_ok gauge\n' >>"$TMP"
+if [ -f "$NOTIFY_FAIL" ]; then
+  emit "px_backup_watch_notify_ok 0"
+else
+  emit "px_backup_watch_notify_ok 1"
+fi
+
 # ------------------------------------------------------------------- backups ---
 # The watchdog (px-backup-watch.sh) writes a single status line:
 #   verdict=<IDLE|OK|FAIL|RUNNING|STALE|HUNG> detail=... checked=<ISO> last_success=<epoch>

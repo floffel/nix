@@ -46,6 +46,18 @@ STALE_AFTER_SEC=$((26 * 3600))
 # A failed notification is logged and never changes the verdict, because a
 # watchdog that dies while reporting is worse than one that only writes files.
 BRIDGE=${BRIDGE:-http://10.20.20.23:9099/}
+# The bridge on nixmonitoring is open to the service LAN, so it now requires a
+# shared token -- otherwise anything plugged into the LAN could post as the
+# pager.  Loopback is exempt, which is how Alertmanager still reaches it; the
+# host is not loopback, so this script presents the token.
+#
+# It lives under /var/lib/secrets on the host, which is the path the nightly
+# host-secrets archive already includes, so this new secret is covered by a
+# backup from the day it is created.  It is read into a variable and passed as
+# one argv string: a token visible in ps on a single-user hypervisor is a worse
+# trade than a notification that fails because curl's config-file syntax was
+# remembered wrongly at 03:00.
+TOKEN_FILE=${TOKEN_FILE:-/var/lib/secrets/pager/bridge-token}
 
 notify() {
   # notify <title> <text> <priority> <tags>
@@ -53,10 +65,27 @@ notify() {
   # Strip the characters that would break the JSON string rather than pulling
   # in a JSON encoder for one line of output.
   body=$(printf '%s' "$2" | tr -d '"\\' | tr '\n\t' '  ' | cut -c1-280)
-  out=$(curl -fsS -m 10 -X POST "$BRIDGE" -H 'Content-Type: application/json' \
+  local auth=()
+  if [ -r "$TOKEN_FILE" ]; then
+    auth=(-H "X-Pager-Token: $(head -1 "$TOKEN_FILE" | tr -d '[:space:]')")
+  else
+    # Loud in the log, and recorded as a failure below: a watchdog that cannot
+    # page has to leave evidence, not just a memory.
+    echo "$(date -Is) notify NO TOKEN at $TOKEN_FILE" >>"$LOG"
+  fi
+  out=$(curl -fsS -m 10 -X POST "$BRIDGE" "${auth[@]}" -H 'Content-Type: application/json' \
         --data-binary "{\"title\":\"$title\",\"text\":\"$body\",\"priority\":\"$prio\",\"tags\":\"$tags\"}" 2>&1)
   rc=$?
-  [ "$rc" -ne 0 ] && echo "$(date -Is) notify FAILED bridge=$BRIDGE rc=$rc out=$out" >>"$LOG"
+  if [ "$rc" -ne 0 ]; then
+    echo "$(date -Is) notify FAILED bridge=$BRIDGE rc=$rc out=$out" >>"$LOG"
+    # Evidence for the sampler: px-host-metrics.sh turns this marker into
+    # px_backup_watch_notify_ok 0, which pages.  "The watchdog ran but could
+    # not reach the pager" is invisible in every other signal this script
+    # writes -- the verdict stays OK, the timer stays healthy.
+    printf '%s\n' "$(date -Is)" >"$STATEDIR/notify-fail" 2>/dev/null
+  else
+    rm -f "$STATEDIR/notify-fail" 2>/dev/null
+  fi
   return 0
 }
 

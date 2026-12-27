@@ -292,6 +292,61 @@ groups:
             journalctl -u matrix-hookshot on nixmatrix for the room and event
             type, then re-run scratch/matrix-alerts-setup.sh.
 
+      - alert: PagerSelfTest
+        # An affordance, not an incident. Writing pager_selftest 1 into a
+        # textfile directory makes a real critical alert walk the whole path:
+        # rule, Alertmanager, bridge, hookshot, room, mention, phone.
+        #   echo 'pager_selftest 1' > /var/lib/node-exporter-textfile/selftest.prom
+        # on nixmonitoring, and delete the file to resolve it. Until
+        # 2026-12-27 the only way to test that path was to break something, so
+        # nobody ever tested it -- which is how hookshot shipped for four
+        # months having never delivered a message.
+        expr: pager_selftest == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Pager self-test alert (no action needed)"
+          description: >-
+            Someone asked for a page on purpose. Remove
+            /var/lib/node-exporter-textfile/selftest.prom on nixmonitoring to
+            clear it.
+
+      - alert: BackupWatchdogCannotPage
+        # The watchdog logs a failed notification and carries on, which is the
+        # right call for a watchdog but leaves no trace in any metric: the
+        # verdict stays OK, the timer stays healthy, and the backup could be on
+        # fire with nobody told. The watchdog drops a marker file when a
+        # notification fails and removes it on the next success.
+        expr: px_backup_watch_notify_ok == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The backup watchdog could not reach the pager"
+          description: >-
+            The last notification from /root/upgrade/05-backup-watch.sh failed.
+            Check the token at /var/lib/secrets/pager/bridge-token against
+            PAGER_TOKEN in /var/lib/secrets/matrix-bridge/webhook.env on
+            nixmonitoring, and look for notify FAILED in /root/upgrade/alerts.log.
+
+      - alert: BackupWatchdogCopyStale
+        # The host has no checkout of this repository. This matcher is the
+        # expected sha256 of scratch/px-backup-watch.sh: if the installed copy
+        # differs, or the sampler is too old to report it, the series vanishes
+        # and this fires. Bump it in the same commit as the script, and
+        # reinstall on the host with scratch/install-px-s3-backup.sh or by hand.
+        expr: absent(px_backup_watch_script_info{sha256="73190f042b56d06ee5439ffc3c4991acbe18e4680fa36b8050c4ca40d9419449"})
+        for: 45m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Proxmox host runs a backup watchdog that is not the one in the repository"
+          description: >-
+            Either /root/upgrade/05-backup-watch.sh is a stale copy or
+            /usr/local/sbin/px-host-metrics.sh is too old to report it. Copy
+            scratch/px-backup-watch.sh to the host and verify with sha256sum.
+
   - name: mail
     rules:
       - alert: MailboxDiskIndexMismatch
@@ -600,3 +655,88 @@ groups:
           description: >
             node_exporter on the host is down or the target was removed, which
             makes the host's disk, pools and backup state invisible again.
+
+  # Things that have no exporter, no port to scrape and no unit state that
+  # means anything: an endpoint behind another box. These exist because
+  # ai.minnecker.com's model backend was unreachable from 2026-12-03 to
+  # 2026-12-27 while open-webui was active, its UI served 200, its own metrics
+  # looked fine and every rule in this file stayed green.
+  - name: endpoints
+    rules:
+      - alert: LlmBackendDown
+        # 192.168.1.196:8123 is the OpenAI-compatible server behind
+        # ai.minnecker.com (Open WebUI's OPENAI_API_BASE_URL) and behind the
+        # kie.minnecker.com proxy. It lives on the far side of the WireGuard
+        # tunnel, so this fires for "the box is off", "the model server died"
+        # and "the tunnel is down" alike -- all three mean no completions.
+        # Critical rather than warning on purpose: a warning now lands in the
+        # room without a mention, and 24 days of invisible downtime is the
+        # evidence that unmentioned is the same as unread.
+        expr: probe_success{job="blackbox",instance="llm-backend"} == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The LLM backend behind ai.minnecker.com is not answering"
+          description: >-
+            No HTTP answer from http://192.168.1.196:8123/v1/models. Check the
+            model server on that box and the WireGuard tunnel (pct exec 100 --
+            wg show) before suspecting Open WebUI itself.
+
+      - alert: LogStoreUnreachable
+        # Loki is the only place with a fleet-wide record of what happened, and
+        # it has no exporter: if it stops accepting writes, containers keep
+        # shipping logs into a black hole and the first hint is a gap in a
+        # query weeks later. Readiness is probed over loopback on nixmonitoring.
+        expr: probe_success{job="blackbox",instance="loki"} == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Loki is not accepting queries on nixmonitoring"
+          description: >-
+            /ready on port 3100 is failing, so log ingestion or query is
+            degraded. Check systemctl status loki and
+            journalctl -u loki -n 50.
+
+  - name: crowdsec
+    rules:
+      - alert: CrowdSecBanSpike
+        # A bucket overflow is CrowdSec issuing a remediation, so the increase
+        # over an hour is a direct measure of attack pressure. Baseline here is
+        # roughly 30/h (scanner noise on public nginx), so the threshold is
+        # about five times normal: a real brute-force or exploit flood crosses
+        # it, the family's ordinary browsing does not come close.
+        #
+        # What this cannot say is whether one of OUR addresses got banned --
+        # the LAPI metrics carry scenario and action but no IP, so that needs
+        # the decisions list (crowdsec-cli decisions list), not a metric.
+        expr: sum(increase(cs_bucket_overflowed_total[1h])) > 150
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CrowdSec issued {{ $value | humanize }} remediations in the last hour"
+          description: >-
+            Well above the usual scanner background. Check the LAPI console on
+            nixnginx (crowdsec decisions / cscli decisions list) for the
+            scenario mix, and confirm no household IP appears in it.
+
+      - alert: CrowdSecNotDeciding
+        # Silence here is not health. If the agent stops overflowing buckets
+        # while it keeps receiving log lines, the pipeline is broken somewhere
+        # between acquisition and the LAPI, and every hostile request since then
+        # has been waved through. 24h of zero remediations with traffic still
+        # arriving is the signal.
+        expr: >-
+          (increase(cs_bucket_poured_total[6h]) > 1000)
+          and (increase(cs_bucket_overflowed_total[24h]) == 0)
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "CrowdSec is parsing traffic but has not remediated anything in 24h"
+          description: >-
+            Thousands of log lines parsed and zero remediations. Check
+            systemctl status crowdsec on nixnginx and whether the bouncer is
+            still connected to the LAPI.

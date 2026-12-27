@@ -170,11 +170,22 @@ echo "hookId: recorded in the bot's room account data"
 # Single-quoted JS on purpose: it goes into a JSON string verbatim, so double
 # quotes or backslashes here would need escaping and invite mistakes.
 #
-# msgtype m.text and the explicit mention are the point of this function, not
-# decoration.  Hookshot defaults webhook output to m.notice, and Matrix's
-# default push rules do not notify for m.notice; without these two fields the
-# room would fill up silently and nothing would ever wake anyone.
-TRANSFORM="var t = (data && typeof data.text === 'string' && data.text.length) ? data.text : JSON.stringify(data); result = { version: 'v2', msgtype: 'm.text', plain: t, mentions: { user_ids: ['"$ALERT_USER"'] }, hints: { showUrlPreviews: false } };"
+# Two things here are the point, not decoration:
+#
+# msgtype m.text.  Hookshot defaults webhook output to m.notice, and Matrix's
+# default push rules do not notify for m.notice; without this the room would
+# fill up silently and nothing would ever wake anyone.
+#
+# The mention, and when it is applied.  A mention is what makes a phone buzz,
+# so it has to mean something: mentioning on every message trains you to
+# ignore the pager, which is worse than no pager.  The bridge prefixes critical
+# payloads with the red-circle marker, so the marker is the contract between
+# the two files -- warnings and all-clears land in the room and wait to be
+# read, criticals reach into your pocket.  If you change the prefix in
+# nixmonitoring/matrix-bridge.py, change the marker here too.
+# No double quotes and no backslashes: this string is embedded in JSON.
+CRIT_MARK="🔴"
+TRANSFORM="var t = (data && typeof data.text === 'string' && data.text.length) ? data.text : JSON.stringify(data); var r = { version: 'v2', msgtype: 'm.text', plain: t, hints: { showUrlPreviews: false } }; if (t.indexOf('"$CRIT_MARK"') !== -1) { r.mentions = { user_ids: ['"$ALERT_USER"'] }; } result = r;"
 
 RES=$(api PUT "/_matrix/client/v3/rooms/$(enc "$ROOM")/state/${HOOK_EVT}/${HOOK}" \
   "{\"name\":\"${HOOK}\",\"includeHookBody\":false,\"waitForComplete\":false,\"transformationFunction\":\"${TRANSFORM}\"}")

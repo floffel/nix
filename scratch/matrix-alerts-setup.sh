@@ -198,7 +198,10 @@ echo "hook: ${HOOK} written to room state"
 # so an HTTP 202 with nothing in the room is exactly what a broken pager looks
 # like from the outside.
 post_test() {
-  local text="pager path test from $(hostname) at $(date -Is) -- no action needed"
+  # The red-circle marker is what turns a room message into a phone buzz (see
+  # TRANSFORM above), so the test carries it: a test that only proves the
+  # message arrived has not proved you will be woken by it.  It will buzz.
+  local text="🔴 pager path test from $(hostname) at $(date -Is) -- no action needed"
   local code
   code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$HOOKID_URL" \
     -H 'Content-Type: application/json' --data "{\"text\":\"${text}\"}" 2>&1)

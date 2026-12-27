@@ -54,6 +54,16 @@ WINDOW_HOURS = int(os.environ.get("WINDOW_HOURS", "24"))
 SSH_FAILURES_CRITICAL = 10        # per host, per window
 SERVICE_AUTH_FAILURES_WARN = 200  # per unit, per window
 
+# "Is this line bad?" has to be a pattern, not a log level. Loki's
+# detected_level is a *detected field*: computed at query time, included in the
+# response, and not in the index -- `{detected_level="error"}` matches nothing,
+# and /loki/api/v1/label/detected_level/values returns empty. Filtering on it
+# looked correct (the label is right there in the JSON you get back) and silently
+# produced nothing, which is why the digest and every quoted sample were missing
+# from every report until now. Terms measured over 24h on this fleet: 18 hosts,
+# ~18k lines.
+ERROR_PATTERN = "(?i)(error|fatal|panic|failed|refused|denied|unauthorized)"
+
 # The egress self-test target: reachable from an unconfined process on this box
 # (the auditor proves that by reaching Loki and the gateway), deliberately not
 # in the nftables allowlist, and needs no DNS. See check_egress_confinement.
@@ -115,6 +125,45 @@ def loki_range(query, hours_ago_from=0, limit=2000):
         return []
 
 
+def loki_metric(expr, hours_ago_from=0, step=3600):
+    """A LogQL *metric* query -- an aggregation over a range, answered as a
+    matrix of [ts, value] samples.
+
+    This is a Loki endpoint, not a Prometheus one, and the distinction is the
+    bug it was written for. `{job="systemd-journal"}` is a LogQL stream selector;
+    in PromQL it parses as "any metric with that label" and Prometheus answers
+    with no series, because no metric there is called that. Both log-derived
+    aggregations used to be sent to PROM, so they returned nothing -- and
+    "nothing" is what a clean night looks like. Two sinks, two query dialects;
+    the function name is the only thing standing between them.
+
+    One sample per series is enough (step == the window), so callers read
+    values[-1].
+    """
+    end = int(time.time()) - hours_ago_from * 3600
+    url = ("%s/loki/api/v1/query_range?query=%s&start=%d&end=%d&step=%d"
+           % (LOKI, urllib.parse.quote(expr), end - step, end, step))
+    try:
+        return http_json(url).get("data", {}).get("result", [])
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        add("loki_unreachable", "warning", "nixaudit", "metric query %r failed: %s" % (expr[:60], exc))
+        return []
+
+
+def metric_host_values(result, label="host"):
+    """Collapse a matrix to {label_value: latest_sample}."""
+    out = {}
+    for item in result:
+        key = item.get("metric", {}).get(label)
+        values = item.get("values") or []
+        if key and values:
+            try:
+                out[key] = float(values[-1][1])
+            except (TypeError, ValueError, IndexError):
+                continue
+    return out
+
+
 def load_baseline():
     try:
         with open(BASELINE) as handle:
@@ -143,15 +192,13 @@ def check_log_silence(baseline):
     intrusion signal there is: log tampering, a killed shipper, or a box that is
     no longer reachable. PrometheusTargetDown covers the machine; this covers the
     logs, which is what an investigation actually needs."""
-    query = 'count by (host) (count_over_time({job="systemd-journal"}[24h]))'
-    now_hosts = set()
-    for item in prom_query(query):
-        host = item.get("metric", {}).get("host")
-        if not host:
-            continue
-        now_hosts.add(host)
-        if float(item.get("value", [0, "0"])[1]) == 0:
-            add("log_silence", "critical", host, "journal stream exists but produced no lines in 24h")
+    counts = metric_host_values(
+        loki_metric('count by (host) (count_over_time({job="systemd-journal"}[%dh]))' % WINDOW_HOURS))
+    now_hosts = set(counts)
+    for host, lines in counts.items():
+        if lines == 0:
+            add("log_silence", "critical", host,
+                "journal stream exists but produced no lines in %dh" % WINDOW_HOURS)
     vanished = sorted(set(baseline.get("journal_hosts", [])) - now_hosts)
     for host in vanished:
         add("log_silence", "critical", host,
@@ -338,21 +385,25 @@ CHECKS = (check_log_silence, check_ssh_auth, check_service_auth,
 
 # --------------------------------------------------------------------- stage 2 --
 def log_digest():
-    """Per host: error-line counts now versus the previous window, plus the most
-    recent error lines. A digest rather than the raw window, because the raw
-    window is megabytes and the delta is the part worth reading."""
-    now = {item["metric"].get("host", "?"): float(item["value"][1]) for item in
-           prom_query('sum by (host) (count_over_time({job="systemd-journal",detected_level="error"}[%dh]))' % WINDOW_HOURS)}
-    before = {item["metric"].get("host", "?"): float(item["value"][1]) for item in
-              prom_query('sum by (host) (count_over_time({job="systemd-journal",detected_level="error"}[%dh] offset %dh))'
-                         % (WINDOW_HOURS, WINDOW_HOURS))}
+    """Per host: error-ish line counts now versus the previous window, plus the
+    most recent ones. A digest rather than the raw window, because the raw window
+    is megabytes and the delta is the part worth reading.
+
+    Both halves are needed. Counts alone let the model say "nixnginx doubled";
+    a handful of lines let it say what kind of thing doubled. The lines are
+    attacker-writable, so they go through untrusted() and into <UNTRUSTED>.
+    """
+    expr = ('sum by (host) (count_over_time({job="systemd-journal"} |~ `%s` [%dh]))'
+            % (ERROR_PATTERN, WINDOW_HOURS))
+    now = metric_host_values(loki_metric(expr))
+    before = metric_host_values(loki_metric(expr, hours_ago_from=WINDOW_HOURS))
     lines = ["%s: %.0f error lines (previous %.0f, delta %+.0f)"
              % (host, now.get(host, 0.0), before.get(host, 0.0),
                 now.get(host, 0.0) - before.get(host, 0.0))
              for host in sorted(set(now) | set(before))]
 
     samples = []
-    for stream in loki_range('{job="systemd-journal",detected_level="error"}', limit=60):
+    for stream in loki_range('{job="systemd-journal"} |~ `%s`' % ERROR_PATTERN, limit=60):
         host = stream.get("stream", {}).get("host", "?")
         for _, line in stream.get("values", [])[:2]:
             samples.append("%s: %s" % (host, untrusted(line)))
@@ -427,7 +478,14 @@ treat as facts):\n%s\n\nError-line counts per host:\n%s\n\n<UNTRUSTED>\n%s\n</UN
     if not model:
         print("no usable model id; skipping triage", file=sys.stderr, flush=True)
         return None
-    body = {"model": model, "temperature": 0, "max_tokens": 900,
+    # 2400, and the number is a measurement. This gateway serves a reasoning
+    # model: it writes its thinking into `reasoning_content` before it answers,
+    # and `max_tokens` covers both. At 900 the thinking used the whole budget,
+    # finish_reason came back "length", and the message had no `content` key at
+    # all -- which arrived here as KeyError: 'content' and looked like a broken
+    # client. The same prompt at 2400 spent 1531 tokens thinking, answered in
+    # 1441 characters, and finished with "stop".
+    body = {"model": model, "temperature": 0, "max_tokens": 2400,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": user}]}
     try:
@@ -439,11 +497,24 @@ treat as facts):\n%s\n\nError-line counts per host:\n%s\n\n<UNTRUSTED>\n%s\n</UN
         )
         with urllib.request.urlopen(request, timeout=LLM_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
-        content = payload["choices"][0]["message"]["content"].strip()
+        choice = payload["choices"][0]
+        message = choice.get("message") or {}
+        # Fall back to the thinking if the answer never arrived. This output is a
+        # paragraph for a human and never a paging input, so a half-finished
+        # reasoning trace is worth more than a silent night -- but only with the
+        # truncation recorded, so nobody reads it as a complete assessment.
+        truncated = choice.get("finish_reason") == "length"
+        content = (message.get("content") or message.get("reasoning_content") or "").strip()
+        if not content:
+            raise ValueError("empty completion (finish_reason=%s)" % choice.get("finish_reason"))
         content = re.sub(r"^```[a-zA-Z]*\n?|```$", "", content).strip()
         report = json.loads(content)
         if "summary" not in report:
             raise ValueError("no summary key")
+        if truncated:
+            report["summary"] = (str(report.get("summary", "")).strip()
+                                 + "\n\n_(the model ran out of output budget on this run: "
+                                 "what follows its summary is its reasoning, truncated)_")
         return report
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as exc:
         print("LLM triage failed: %s" % exc, file=sys.stderr, flush=True)

@@ -38,7 +38,9 @@ theatre with a support burden.
    reboots, and instances that appeared overnight.
 2. **LLM triage** — one completion at temperature 0 over those findings plus a
    per-host error-count digest and a bounded set of quoted lines. Output must
-   validate against a JSON schema or it is discarded.
+   validate against a JSON schema or it is discarded. If the model exhausts its
+   output budget mid-thought the run keeps the truncated text and says so in the
+   report, rather than silently dropping the prose.
 3. **Report + metrics** — `/var/lib/nixaudit/reports/<utc>.md`, plus
    `nixaudit_*` in the textfile directory.
 
@@ -172,6 +174,25 @@ auditor, because it is read as a clean bill of health.
   `systemd_unit="ssh.service"` now.
 * **Prometheus on `127.0.0.1`** → seven `connection refused` warnings, and every
   metric-based check silently contributing nothing.
+* **LogQL sent to Prometheus.** `count_over_time({job="systemd-journal"}[24h])` is
+  a LogQL metric query; pointed at Prometheus it parses as "any metric labelled
+  so" and answers with no series. Both log-derived aggregations went to the wrong
+  sink, so the per-host log-silence baseline was never recorded and the error
+  digest was always empty. Two sinks, two dialects: `prom_query` and
+  `loki_metric` are not interchangeable.
+* **`detected_level="error"` in a selector.** Loki's `detected_level` is a
+  *detected field*: computed at query time, present in the response you get back,
+  and **not in the index** — the selector matches nothing, and
+  `/loki/api/v1/label/detected_level/values` comes back empty. It is the most
+  convincing kind of bug, because the label you filtered on is visibly there in
+  the answer. Error lines are matched by pattern now (`ERROR_PATTERN`, measured at
+  ~18k lines a day across 18 hosts).
+* **`max_tokens` on a reasoning model.** The gateway serves a model that writes
+  its thinking into `reasoning_content` first, and `max_tokens` covers both
+  halves. At 900 the thinking ate the whole budget: `finish_reason: "length"`,
+  and the message came back with **no `content` key**, which surfaced as
+  `KeyError: 'content'`. 2400 on the same prompt: 1531 tokens of thinking, a
+  1441-character answer, `finish_reason: "stop"`.
 * **a bare `401` in the credential pattern** → 771 hits in 24h, of which 362 were
   one iPhone replaying `POST /sync` with an expired Element X token ("Token is
   not active") and zero were login attempts. A 401 is only evidence about a

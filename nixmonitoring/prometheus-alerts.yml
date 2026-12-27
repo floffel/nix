@@ -856,7 +856,7 @@ groups:
         # Same trick as the host scripts: the auditor reports its own sha256 and
         # this matcher is the repository's, so a stale install pages.
         # Bump this hash in the same commit as nixaudit/audit.py.
-        expr: absent(nixaudit_script_info{sha256="cf9550aaadd8ceffa3d6395e607e5697e0eba2bd5cc0412382e64029298c0fb7"})
+        expr: absent(nixaudit_script_info{sha256="6dc675734c742db0d7341d8f124999cf3da21538eceabd13b373b20a8eaee3de"})
         for: 2h
         labels:
           severity: warning

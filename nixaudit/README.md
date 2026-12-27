@@ -37,10 +37,13 @@ theatre with a support burden.
    failures on the internet-facing services, units in `state=failed`, unexplained
    reboots, and instances that appeared overnight.
 2. **LLM triage** — one completion at temperature 0 over those findings plus a
-   per-host error-count digest and a bounded set of quoted lines. Output must
-   validate against a JSON schema or it is discarded. If the model exhausts its
-   output budget mid-thought the run keeps the truncated text and says so in the
-   report, rather than silently dropping the prose.
+   per-host error-count digest and a bounded set of quoted lines. The output is
+   asked for as JSON and parsed with three levels of tolerance: strict parse,
+   then the first brace-balanced object (the usual failure is a model that says
+   "Sure, here you go:" first), then the prose itself. Nothing is discarded,
+   because nothing this stage produces can page or act — and each fallback says
+   so in the report, so unstructured triage is visible instead of silent. A
+   truncated mid-thought answer is kept and marked the same way.
 3. **Report + metrics** — `/var/lib/nixaudit/reports/<utc>.md`, plus
    `nixaudit_*` in the textfile directory.
 

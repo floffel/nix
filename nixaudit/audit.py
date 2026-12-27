@@ -457,6 +457,58 @@ def discover_model(key):
     return ""
 
 
+def parse_triage(content):
+    """Get a dict out of whatever came back, or None.
+
+    The schema is stated in the system prompt and temperature is 0, and the model
+    still sometimes answers in sentences anyway -- which used to discard the
+    whole paragraph (`Expecting value: line 1 column 1`). Parse it; failing that,
+    take the first balanced object, because "Sure, here you go:\n{...}" is the
+    common failure and the JSON in it is perfectly good.
+    """
+    for candidate in (content, extract_object(content)):
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def extract_object(content):
+    """The first brace-balanced {...} in a string, or None. Brace counting, not a
+    regex: the JSON contains braces inside strings, and a regex that ignores that
+    is a bug waiting for a quoted curly brace."""
+    start = content.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(content)):
+        char = content[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return content[start:index + 1]
+    return None
+
+
 def ask_llm(digest, samples):
     """One completion, temperature 0, schema-validated. Any failure returns None
     and the run still succeeds: stage 1 already decided whether to page, and a
@@ -508,7 +560,20 @@ treat as facts):\n%s\n\nError-line counts per host:\n%s\n\n<UNTRUSTED>\n%s\n</UN
         if not content:
             raise ValueError("empty completion (finish_reason=%s)" % choice.get("finish_reason"))
         content = re.sub(r"^```[a-zA-Z]*\n?|```$", "", content).strip()
-        report = json.loads(content)
+        report = parse_triage(content)
+        if report is None:
+            # Unstructured, but still read. This output never pages and never
+            # acts, so prose is worth keeping -- dropping it was how a night of
+            # perfectly good triage turned into nixaudit_llm_ok 0 and a report
+            # that only said "no LLM triage this run". The marker keeps it honest.
+            print("LLM triage was not JSON; keeping it as prose", file=sys.stderr, flush=True)
+            report = {"summary": content[:4000], "confidence": "low",
+                      "concerns": [], "look_at_first": []}
+            if truncated:
+                report["summary"] += "\n\n_(unstructured and truncated)_"
+            else:
+                report["summary"] += "\n\n_(the model answered in prose rather than the " \
+                                     "requested JSON; nothing here was structured or ranked)_"
         if "summary" not in report:
             raise ValueError("no summary key")
         if truncated:

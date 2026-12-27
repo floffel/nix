@@ -45,13 +45,21 @@ BOTQ=$(enc "$BOT")
 
 api() { # method path [json-body]
   local method=$1 path=$2 body=${3:-}
+  # The appservice acts as its bot user through ?user_id=.  Note the ? vs &:
+  # appending "&user_id=" to a path that has no query string turns the path
+  # itself into "createRoom&user_id=..." and Synapse answers M_UNRECOGNIZED
+  # ("Unrecognized request"), which reads like a permissions problem and is not.
+  case "$path" in
+    *\?*) sep="&" ;;
+    *) sep="?" ;;
+  esac
   if [ -n "$body" ]; then
     curl -sS -m 20 -X "$method" -H "Authorization: Bearer $AS" \
       -H 'Content-Type: application/json' --data "$body" \
-      "${HS}${path}&user_id=${BOTQ}" 2>&1
+      "${HS}${path}${sep}user_id=${BOTQ}" 2>&1
   else
     curl -sS -m 20 -X "$method" -H "Authorization: Bearer $AS" \
-      "${HS}${path}&user_id=${BOTQ}" 2>&1
+      "${HS}${path}${sep}user_id=${BOTQ}" 2>&1
   fi
 }
 

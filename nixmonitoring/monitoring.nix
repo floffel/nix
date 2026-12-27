@@ -304,10 +304,16 @@
   # unlike nixaudit the numeric uid is not referenced by a firewall rule, so it
   # is left to the allocator instead of being pinned.
   #
-  # PrivateNetwork is the part worth reading: this process talks to Prometheus,
-  # Loki and the bridge, all three of them on 127.0.0.1, so it is given a
-  # namespace with loopback and nothing else. It is the only unit here that
-  # holds the pager's path to the room, and it cannot be pointed anywhere else.
+  # Not PrivateNetwork=yes, and it is worth recording why: that option gives the
+  # unit its own network namespace with its own loopback, and Prometheus, Loki
+  # and the bridge all live in *this* container's namespace -- so a private
+  # loopback reaches none of them and the first query dies with ECONNREFUSED.
+  # Confining it that way would mean pinning its uid and writing an nftables
+  # rule that allows only `oifname "lo"`, which is real machinery for a unit that
+  # is a client-only oneshot, runs a checked-in script, and consumes no
+  # attacker-writable text. That last part is the actual reason it is allowed to
+  # hold the pager's address, and it is the same reason the auditor is not: see
+  # nixaudit/audit.nix for the version of this where the walls are worth it.
   users.groups.nightly-recap = { };
   users.users.nightly-recap = {
     isSystemUser = true;
@@ -338,7 +344,6 @@
         "TEXTFILE=/var/lib/node-exporter-textfile/recap.prom"
         "STAMP=/var/lib/nightly-recap/last-post"
       ];
-      PrivateNetwork = true;
       CapabilityBoundingSet = "";
       AmbientCapabilities = "";
       LockPersonality = true;

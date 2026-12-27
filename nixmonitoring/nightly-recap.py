@@ -251,10 +251,24 @@ def main():
         return 0
 
     results = checks()
+    if all(ok is None for _, ok, _ in results):
+        # Nothing could be read, which means this instance is broken rather than
+        # the fleet being unhealthy. Saying so in the room would be two lies at
+        # once: it implies the checks ran, and it marks the night as reported.
+        # Exit non-zero instead, and let NightlyRecapStale be the signal.
+        print("no check returned a number: Prometheus and Loki are both "
+              "unreachable from here; refusing to post", file=sys.stderr)
+        return 1
     extra = notes()
     level, title, body, failed = compose(results, extra)
 
-    status = post(level, title, body)
+    try:
+        status = post(level, title, body)
+    except (urllib.error.URLError, OSError) as exc:
+        # The bridge is the one dependency that is not sampled: if it is gone,
+        # nothing else here matters, and the journal line is the evidence.
+        print("could not reach the bridge at %s: %s" % (BRIDGE, exc), file=sys.stderr)
+        return 1
     print("recap: %s -> %s (bridge HTTP %s)%s"
           % (level, title, status, (" failed: " + ", ".join(failed)) if failed else ""), flush=True)
 

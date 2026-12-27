@@ -55,6 +55,11 @@ PUSH_RETRIES = 3
 # intrusion detection the newest lines are the ones anyone acts on, and a
 # bounded buffer means a long Loki outage cannot grow this process's memory.
 MAX_BUFFERED = 5000
+# First-run history window, and a hard cap on it. The window exists so a fresh
+# install is useful immediately; the cap exists so a wrong guess about retention
+# cannot turn into a bulk import.
+BOOTSTRAP_SINCE = os.environ.get("BOOTSTRAP_SINCE", "-1h")
+BOOTSTRAP_LIMIT = int(os.environ.get("BOOTSTRAP_LIMIT", "20000"))
 
 # name -> compiled pattern. Keep labels low-cardinality: one series per name,
 # no per-IP or per-user labels, or a brute-force attempt would itself become a
@@ -221,12 +226,53 @@ def journal():
         "journalctl", "-f", "-o", "json", "--no-pager",
         "--cursor-file", CURSOR,
     ]
-    # Boot from "today" the first time, so the very first run does not replay
-    # 940 MB of archive into Loki. After that the cursor file carries position.
-    if not os.path.exists(CURSOR):
-        cmd += ["--since", "-1h"]
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, bufsize=1)
+    # No --since here: journalctl refuses to combine it with --cursor-file
+    # ("Please specify only one of --since=, --cursor=, --cursor-file=,
+    # --after-cursor=") and exits 1, which looks like a journal problem and is
+    # an argument problem. The first-run window is seeded by bootstrap()
+    # instead, so this call is the same every time.
+    #
+    # stderr is inherited on purpose. Sending it to DEVNULL turned "insufficient
+    # permissions" into a silent restart loop; now journalctl's own words reach
+    # journalctl -u px-journal-ship.
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+
+def bootstrap():
+    """First run only: push the recent window, then leave the cursor at its end.
+
+    Without this the follow loop starts from the beginning of the archive --
+    940 MB on this host -- and the first thing the new log pipeline does is
+    flood Loki. BOOTSTRAP_LIMIT caps it so a mistake here cannot take the log
+    store down with it.
+    """
+    cmd = ["journalctl", "--since", BOOTSTRAP_SINCE, "-o", "json", "--no-pager",
+           "--show-cursor"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print("bootstrap journalctl rc=%s: %s" % (proc.returncode, proc.stderr.strip()[:200]),
+              file=sys.stderr, flush=True)
+        return []
+    entries = []
+    cursor = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("cursor="):
+            cursor = line[len("cursor="):].strip()
+            continue
+        if not line.strip():
+            continue
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            continue
+    if cursor:
+        with open(CURSOR, "w") as handle:
+            handle.write(cursor)
+    if len(entries) > BOOTSTRAP_LIMIT:
+        print("bootstrap truncated %d entries to %d" % (len(entries), BOOTSTRAP_LIMIT),
+              file=sys.stderr, flush=True)
+        entries = entries[-BOOTSTRAP_LIMIT:]
+    return entries
 
 
 def main():
@@ -236,6 +282,20 @@ def main():
     buffer = []
     flushed = time.time()
     beat = time.time()
+
+    if not os.path.exists(CURSOR):
+        for record in bootstrap():
+            labels, ts_ns, text = record_line(record)
+            if labels["systemd_unit"] in SKIP_UNITS:
+                continue
+            scan(text)
+            buffer.append((labels, ts_ns, text))
+        print("bootstrapped %d entries from %s" % (len(buffer), BOOTSTRAP_SINCE),
+              file=sys.stderr, flush=True)
+        if push(buffer):
+            shipped += len(buffer)
+            buffer = []
+
     proc = journal()
 
     while running:

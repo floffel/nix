@@ -765,7 +765,7 @@ groups:
         # sha256 and this matcher is the repository's. Any drift -- a hand-edit
         # on the host, a forgotten reinstall -- makes the series stop matching
         # and pages. Bump this hash in the same commit as the script.
-        expr: absent(px_journal_shipper_info{sha256="5807c6ae58ca759940e519ff90b0c86b7347144fdea08ad178985d1c53ad5048"})
+        expr: absent(px_journal_shipper_info{sha256="86e5ccc910e1a50268d959d6bf757d3599cc060263ea3865891c54794cc2fe91"})
         for: 45m
         labels:
           severity: warning

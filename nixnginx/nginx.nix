@@ -257,7 +257,28 @@ in
         ~^[23] 0;
         default 1;
       }
-      access_log syslog:server=unix:/dev/log combined if=$access_loggable;
+      # The 2xx filter above has one blind spot worth naming: Synapse mirrors
+      # every Matrix upload into the Garage bucket *before* answering
+      # (nixmatrix/synapse.nix, store_synchronous: true), so an upload can sit
+      # open for tens of seconds and still return 200 — and the edge then logs
+      # nothing about it. On 2026-12-27 that made a "video upload failed"
+      # report impossible to split into "never reached the proxy" versus
+      # reached it and was slow; the duration was only ever in Synapse's own
+      # access log. Logging the request line costs nothing here (a handful per
+      # day) and answers exactly that question. Downloads are deliberately NOT
+      # included: Element's service worker fetches dozens of media objects per
+      # room, which is what made the unfiltered log unusable in the first place.
+      map $request_uri $matrix_media_write {
+        default                               0;
+        "~^/_matrix/media/v3/(upload|create)" 1;
+      }
+      # `if=` takes a single variable, not an expression, so OR the two
+      # conditions through a concatenated map: any "1" in the pair logs.
+      map "$access_loggable$matrix_media_write" $nginx_loggable {
+        default 0;
+        "~1"    1;
+      }
+      access_log syslog:server=unix:/dev/log combined if=$nginx_loggable;
       error_log syslog:server=unix:/dev/log;
 
       # Include LDAP configurations from the isolated mail/ldap secrets mount

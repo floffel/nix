@@ -73,7 +73,11 @@ CORPUS_BUDGET = int(os.environ.get("CORPUS_BUDGET", str(60 * 1024 * 1024)))
 
 # Agent budget. Generous enough to follow a hunch through several files, small
 # enough that a model talking to itself cannot run until morning.
-MAX_TURNS = int(os.environ.get("MAX_TURNS", "14"))
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "12"))
+# Once the budget is spent the model gets a few more calls, but only to write the
+# report. Refusing a search and then ending the run on the same turn would punish
+# one bad answer with no chance to answer again.
+MAX_SUBMIT_TRIES = int(os.environ.get("MAX_SUBMIT_TRIES", "3"))
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "660"))
 # The submit_report call that ends a run is itself a model call, and on this
 # gateway a call costs 40-60s. Without a reserve the wall-clock budget expires
@@ -704,16 +708,33 @@ def cmd_audit():
     tool_chars = 0
     tokens = MAX_TOKENS
     retries = 0
-    while turns < MAX_TURNS and time.time() - started < MAX_SECONDS:
+    while turns < MAX_TURNS + MAX_SUBMIT_TRIES and time.time() - started < MAX_SECONDS:
         turns += 1
         # Three ways to run out, and the time one has to trigger early: the
         # forced submit is itself a model call, and a budget that expires while
         # that call is still owed throws away a run that already did the work.
-        final = (turns >= MAX_TURNS - 1
+        final = (turns >= MAX_TURNS
                  or tool_chars >= TOTAL_TOOL_CHARS
                  or time.time() - started > MAX_SECONDS - FINAL_RESERVE_SECONDS)
         if final:
             tokens = FINAL_TOKENS
+        # What this turn may call. The gateway is not trusted to enforce this:
+        # on the first live run the agent was offered submit_report alone,
+        # answered with a `search` call, and the loop ran it -- because the loop
+        # keyed off the name in the reply instead of the set it had sent. Free
+        # choice of question over the corpus is the design; free choice to ignore
+        # the deadline is not, and an agent that never summarises is a run that
+        # produced nothing however much it read.
+        offered = ["submit_report"] if final else sorted(TOOL_IMPL) + ["submit_report"]
+        if turns == MAX_TURNS // 2 and report is None:
+            # Say it before the gate closes rather than only after. A model that
+            # knows the budget is half spent starts choosing better; a model that
+            # learns it only at the wall has wasted the difference.
+            messages.append({"role": "user", "content":
+                             "Budget note: half your turns are gone. Converge -- one or "
+                             "two more searches, then call submit_report with what you "
+                             "actually saw. \"This looked odd and I could not confirm "
+                             "it\" is a good answer; silence is not."})
         try:
             choice = ask(model, messages, key,
                          tool_choice="required" if final else "auto",
@@ -755,7 +776,13 @@ def cmd_audit():
                 args = json.loads((call.get("function") or {}).get("arguments") or "{}")
             except ValueError:
                 args = {}
-            if name == "submit_report":
+            if name not in offered:
+                result = {"error": ("%s is not available any more. submit_report is the "
+                                    "only call left -- report what you already saw."
+                                    % name) if final else ("no such tool: %s" % name)}
+                print("turn %d: model called %r, which was not offered (offered: %s)"
+                      % (turns, name, ", ".join(sorted(offered))), file=sys.stderr, flush=True)
+            elif name == "submit_report":
                 # An empty object parses fine and would count as a finished run.
                 # Requiring a summary means nixaudit_deep_ok 1 means "the model
                 # actually said something", not "it called the right tool name".

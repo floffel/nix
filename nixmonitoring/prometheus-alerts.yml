@@ -1035,7 +1035,7 @@ groups:
         # its own sha256 and this matcher is the repository's. Bump it in the
         # same commit as nixaudit/lab.py, and switch nixaudit afterwards, or this
         # fires against a copy that is current.
-        expr: absent(nixaudit_deep_script_info{sha256="a74099269a15ecb98e042e8ce6e5925fdd42be419080e7a91d67a9096133c396"})
+        expr: absent(nixaudit_deep_script_info{sha256="5c105b37c6e7d1ff6cd401990ac5a4cbec9e39de162aac155425803be5941790"})
         for: 2h
         labels:
           severity: warning

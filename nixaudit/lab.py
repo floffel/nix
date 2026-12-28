@@ -90,6 +90,20 @@ MAX_TOOL_CHARS = 4000              # per tool result
 TOTAL_TOOL_CHARS = 90000           # across the whole conversation
 MAX_MATCHES = 40
 
+# Output ceiling per model call. Measured on this gateway: at 900 tokens a call
+# ends with finish_reason=length and no content key at all, and a one-shot audit
+# completed at 2400 having spent ~1531 tokens on reasoning. This is a reasoning
+# model, so thinking is billed against the same ceiling as the answer.
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2400"))
+# The forced final call is different work: it has to *write the report*, which is
+# the largest single output of the run, and it happens on a conversation that has
+# already used its turns. Giving it the same 2400 as a "which file next" turn is
+# how a first live run reached turn 14 with 34 tool calls and no report at all.
+FINAL_TOKENS = int(os.environ.get("FINAL_TOKENS", "6000"))
+RETRY_TOKENS = 3000
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "2"))
+RETRY_CEILING = 12000
+
 # What goes into the corpus. Patterns, not levels: Loki's detected_level is a
 # detected field and is not selectable (see nixaudit/audit.py for that story).
 # The counts next to each are measured over 24h on this fleet, and they are what
@@ -619,11 +633,12 @@ def discover_model(key):
         return ""
 
 
-def ask(model, messages, key, tool_choice="auto", force_submit=False):
+def ask(model, messages, key, tool_choice="auto", force_submit=False, max_tokens=None):
     tools = TOOLS
     if force_submit:
         tools = [t for t in TOOLS if t["function"]["name"] == "submit_report"]
-    body = {"model": model, "temperature": 0, "max_tokens": 2400,
+    body = {"model": model, "temperature": 0,
+            "max_tokens": MAX_TOKENS if max_tokens is None else max_tokens,
             "messages": messages, "tools": tools, "tool_choice": tool_choice}
     request = urllib.request.Request(
         LLM_BASE + "/chat/completions", data=json.dumps(body).encode("utf-8"),
@@ -687,6 +702,8 @@ def cmd_audit():
     turns = 0
     tool_calls = 0
     tool_chars = 0
+    tokens = MAX_TOKENS
+    retries = 0
     while turns < MAX_TURNS and time.time() - started < MAX_SECONDS:
         turns += 1
         # Three ways to run out, and the time one has to trigger early: the
@@ -695,15 +712,32 @@ def cmd_audit():
         final = (turns >= MAX_TURNS - 1
                  or tool_chars >= TOTAL_TOOL_CHARS
                  or time.time() - started > MAX_SECONDS - FINAL_RESERVE_SECONDS)
+        if final:
+            tokens = FINAL_TOKENS
         try:
             choice = ask(model, messages, key,
                          tool_choice="required" if final else "auto",
-                         force_submit=final)
+                         force_submit=final, max_tokens=tokens)
         except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
             print("model call failed on turn %d: %s" % (turns, exc), file=sys.stderr)
             break
         message = choice.get("message") or {}
         calls = message.get("tool_calls") or []
+        finish = str(choice.get("finish_reason") or "")
+        # Every turn says how it ended. Without this the journal can say "no
+        # report" but not why, and "the model declined" versus "the answer was
+        # cut off at 2400 tokens" need opposite fixes.
+        print("turn %d: finish=%s calls=%d tool_chars=%d tokens=%d"
+              % (turns, finish or "?", len(calls), tool_chars, tokens), flush=True)
+        if finish == "length" and retries < MAX_RETRIES:
+            # Truncated, not finished. Re-ask the same question with more room
+            # rather than filing a cut-off sentence as the model's conclusion.
+            retries += 1
+            tokens = min(tokens + RETRY_TOKENS, RETRY_CEILING)
+            turns -= 1
+            print("turn cut short at the ceiling; retrying with %d output tokens"
+                  % tokens, file=sys.stderr, flush=True)
+            continue
         if not calls:
             # No tool call and no report: take the prose as a last resort rather
             # than losing the run, and say that it arrived unstructured.
@@ -730,6 +764,13 @@ def cmd_audit():
                     result = {"accepted": True}
                 else:
                     result = {"error": "submit_report needs a non-empty summary"}
+                    # Say why the report was refused. A rejected final call that
+                    # logs nothing is how "no report" ends up unexplainable.
+                    print("submit_report refused: args=%s finish=%s raw=%s"
+                          % (sorted(args)[:8] if isinstance(args, dict) else type(args).__name__,
+                             finish,
+                             str((call.get("function") or {}).get("arguments") or "")[:240]),
+                          file=sys.stderr, flush=True)
             elif name in TOOL_IMPL:
                 tool_calls += 1
                 try:

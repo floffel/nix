@@ -202,6 +202,15 @@ class Handler(BaseHTTPRequestHandler):
         if not 200 <= upstream < 300:
             print("hookshot returned %s (%s)" % (upstream, title), file=sys.stderr, flush=True)
             return self.reply(502)
+        # One line per accepted message, and the level is in it. Until now the
+        # bridge logged failures only, so "did that deep-audit report actually
+        # reach the room silently, or did it buzz?" could not be answered after
+        # the fact by anyone -- the sender's intent was in its own journal, and
+        # the room's copy was the only other witness. The mention policy is the
+        # one contract in this container that a human's sleep depends on, so it
+        # gets a trail: `journalctl -u matrix-bridge.service -g posted`.
+        print("posted %s %s (%d chars)" % (level, title[:80] or "(untitled)", len(text)),
+              flush=True)
         self.reply(200)
 
     def do_GET(self):

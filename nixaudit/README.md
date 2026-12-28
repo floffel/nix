@@ -205,13 +205,19 @@ auditor, because it is read as a clean bill of health.
   finding now also names the top three source addresses, because "who" is the
   first question and the answer is already in the log line.
 
-## Deploying a change to audit.py
+## Deploying a change to audit.py or lab.py
 
-Two containers, one hash, so the order matters and the failure is self-inflicted
-noise rather than a hole:
+Two containers, one hash per script, so the order matters and the failure is
+self-inflicted noise rather than a hole:
 
-1. Edit `audit.py`, recompute `shasum -a 256`, write the new value into
-   `AuditorCopyStale` in `nixmonitoring/prometheus-alerts.yml`, commit, push.
+1. Edit `audit.py` (or `lab.py`), recompute `shasum -a 256`, write the new value
+   into `AuditorCopyStale` (or `AuditorDeepCopyStale`) in
+   `nixmonitoring/prometheus-alerts.yml`, commit, push.
+
+`AuditorDeepCopyStale` is the rule that catches a silent divergence here, and it
+earned its keep immediately: the deep script changed three times during its first
+evening, and each time the hash had to move in the same commit. A rule whose
+expected value lives somewhere else is a rule that will be quietly wrong.
 2. `nixos-rebuild switch` on **CT118** (it pulls the repo itself: `/root/deploy.sh`).
 3. `nixos-rebuild switch` on **CT113**, which is what actually loads the rules
    file. Skipping this leaves the old hash in the running rule set while CT118
@@ -220,6 +226,116 @@ noise rather than a hole:
    whose job is to catch a copy that is stale.
 
 The alert has `for: 2h`, so doing both switches in one sitting never pages.
+
+## The deep audit: an agent that may choose its own questions
+
+`lab.py`, three uids, one timer at 03:15. It runs in the same container as the
+one-shot auditor because it reads the same inputs, and it is a separate thing
+because it needs a different wall around it.
+
+The one-shot auditor quotes about twenty lines out of the ~18,000 the fleet
+writes a day and can only describe what the deterministic checks already
+found. It cannot notice the thing nobody thought to count, which is the only
+reason to put a model near logs at all. So the deep half hands a model a
+toolbox (`list_sources`, `search`, `read_lines`, `fleet_facts`) and lets it
+choose what to grep, in any order, until its budget runs out.
+
+### The split is the security design, not the prompt
+
+| uid | user | egress | filesystem | runs a model |
+|---|---|---|---|---|
+| 930 | `nixaudit` | Loki, Prometheus, gateway | own state dir | one-shot |
+| 931 | `nixaudit-postman` | Loki, Prometheus, bridge | writes `corpus/`, reads `reports/` | **never** |
+| 932 | `nixaudit-deep` | **gateway only** | reads `corpus/` read-only, writes `reports/` | agent loop |
+
+No uid can do two dangerous things at once:
+
+> the thing that talks to the model can reach nothing else, and the thing that
+> holds the credentials never talks to the model.
+
+`nixaudit-deep` has the inference key and a copy of yesterday's logs. It cannot
+reach Loki, Prometheus, the pager, the internet, a shell, or any credential but
+its own. Loki matters more than it looks: `auth_enabled` is false on this LAN,
+so Loki reachable from a prompt-injected process is not read access, it is the
+ability to *write* the evidence we are looking for. The agent therefore probes
+Loki before it spends a token and **refuses to run at all** if Loki answered.
+Confinement is the premise of the container; when the premise is gone the
+correct output is nothing.
+
+Measured on the live container rather than asserted (`nixaudit/audit.nix` holds
+the rule table, and this is what the rules do):
+
+| uid | Loki 3100 | Prometheus 9090 | bridge 9099 | gateway 8123 | 1.1.1.1:443 |
+|---|---|---|---|---|---|
+| 930 `nixaudit` | open | open | refused | open | refused |
+| 931 `nixaudit-postman` | open | open | open | **refused** | refused |
+| 932 `nixaudit-deep` | **refused** | **refused** | **refused** | open | refused |
+
+### What the model cannot do, and who delivers the report
+
+The agent has no "send a message" tool. `deliver` is a third mode that runs as
+the postman after the agent exits, and it is the program, never the model,
+that decides a report is sent and sent once. Delivery is always **amber**:
+model output must not be able to wake you up. `nixaudit_deep_concerns` is
+exported so a human can watch the model's own severity counts, and no alert
+rule reads it.
+
+Ownership carries the same split, so neither half can forge the other's
+artifact: `corpus/` is written by the postman and read by the agent;
+`reports/` is written by the agent and read by the postman.
+
+### Budgets (measured, not guessed)
+
+The corpus is four sources pulled in 24 hour-long slices, because Loki caps a
+query at 5000 entries and truncation is recorded rather than dropped. First
+live run, 24h window, 65 s wall clock, 73.6 MB peak:
+
+| source | lines | bytes |
+|---|---|---|
+| errors | 10,277 | 3.1 MB |
+| security | 14,223 | 3.8 MB |
+| warnings | 21,192 | 3.6 MB |
+| errors_prev | 16,783 | 5.0 MB |
+
+~15.5 MB against a 60 MB budget, no source truncated. Multi-line journal
+entries are folded onto one line and counted (25 in the first run), because a
+newline inside a record would otherwise split it and lose the host and unit
+columns.
+
+The agent gets 14 turns, 660 s plus a 150 s reserve for the final call, 90k
+characters of tool output. A truncated tool result says it was truncated: a
+silently cut match list reads exactly like a complete one, and a model that
+believes it saw everything stops looking.
+
+### Running it by hand
+
+```bash
+systemctl start nixaudit-deep-fetch.service   # OnSuccess= chains to the rest
+journalctl -u nixaudit-deep-fetch -u nixaudit-deep -u nixaudit-deep-deliver -f
+```
+
+The chain is `fetch → audit → deliver`, each step gated on the previous one's
+success. A night with no corpus produces no report, and a night with no report
+delivers nothing.
+
+### Eight rules, none of them the model's opinion
+
+`AuditorDeepStale`, `AuditorDeepFailed`, `AuditorDeepEgressOpen` (critical, the
+only one that pages), `AuditorDeepFetchFailed`, `AuditorDeepSourceEmpty`,
+`AuditorDeepNotDelivered`, `AuditorDeepBlind` (turns with zero tool calls: the
+model is talking about the logs instead of reading them), `AuditorDeepCopyStale`.
+
+### Known limits of this layer
+
+* It reads a *copy* of the logs, capped and sliced. Loki is the source of
+  truth; the corpus is a window into it, and the manifest records what was cut.
+* `search` counts and samples; it cannot aggregate. "This host logs 3× more
+  than the others" is a fleet_facts question, not a grep question.
+* Novelty is a diff against one previous day. Something that has been unusual
+  for a week looks normal here.
+* The agent's confidence is a string a model produced. The report is advice to a
+  human, and every paging decision in this container is made by a threshold
+  that a model cannot touch.
 
 ## Known limits
 

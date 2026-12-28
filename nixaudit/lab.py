@@ -251,6 +251,19 @@ def write_textfile(path, body):
 
 # ------------------------------------------------------------------------- fetch
 
+def stamp_utc(raw):
+    """Loki nanosecond stamp -> 'YYYY-MM-DDThh:mm:ssZ'.
+
+    Loki sends ns as a decimal string. Truncating the string rather than parsing
+    it keeps this exact and cheap on 60k calls a night.
+    """
+    try:
+        seconds = int(raw) // 1000000000
+    except (TypeError, ValueError):
+        return "?"
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
 def fetch_logs(pattern, window_start, window_end):
     """Pull one pattern out of Loki in hour-long slices.
 
@@ -292,8 +305,8 @@ def fetch_logs(pattern, window_start, window_end):
                 # rather than hidden.
                 if "\n" in line:
                     multiline += 1
-                lines.append("%s\t%s\t%s"
-                             % (host, unit,
+                lines.append("%s\t%s\t%s\t%s"
+                             % (stamp_utc(stamp), host, unit,
                                 line.replace("\t", " ").replace("\n", "\\n").rstrip()))
         if len(streams) and sum(len(s.get("values", [])) for s in streams) >= LOKI_SLICE_LIMIT:
             truncated = True
@@ -436,7 +449,10 @@ TOOLS = [
         "name": "search",
         "description": "Regex-search the corpus. mode=counts returns matches per host "
                        "(use it to spot the host that is unusual); mode=content returns "
-                       "the matching lines. Applies to one file or all of them.",
+                       "the matching lines as source | utc | host | unit | message. "
+                       "Applies to one file or all of them -- when you search all of "
+                       "them, the source column is what tells you which day a match "
+                       "belongs to, so never call something new without reading it.",
         "parameters": {"type": "object", "properties": {
             "pattern": {"type": "string", "description": "Python regex, case-insensitive"},
             "source": {"type": "string", "description": "file name without .tsv, or omit for all"},
@@ -446,8 +462,8 @@ TOOLS = [
             "required": ["pattern", "mode"]}}},
     {"type": "function", "function": {
         "name": "read_lines",
-        "description": "Read a window of a corpus file. Lines come back as "
-                       "host<TAB>unit<TAB>message.",
+        "description": "Read a window of a corpus file in order. Lines come back as "
+                       "utc | host | unit | message.",
         "parameters": {"type": "object", "properties": {
             "source": {"type": "string"},
             "offset": {"type": "integer", "description": "0-based line number"},
@@ -525,7 +541,14 @@ def tool_list_sources(args):
     for name, path in sorted(corpus_files().items()):
         with open(path, "rb") as handle:
             data = handle.read()
-        sources[name] = {"lines": data.count(b"\n"), "bytes": len(data)}
+        # Count records the collector could not write, and tell the model they
+        # exist. A host whose lines all lost a column would otherwise vanish from
+        # the audit without a trace, which is the one failure an auditor must not
+        # be able to hide.
+        records = [line for line in data.decode("utf-8", "replace").split("\n") if line]
+        good = sum(1 for line in records if line.count("\t") >= 3)
+        sources[name] = {"lines": good, "bytes": len(data),
+                         "unparseable_records": len(records) - good}
     manifest = {}
     try:
         with open(os.path.join(CORPUS, "manifest.json")) as handle:
@@ -554,10 +577,13 @@ def iter_lines(source, host=None):
             continue
         with open(path, errors="replace") as handle:
             for number, line in enumerate(handle, 1):
-                fields = line.rstrip("\n").split("\t", 2)
-                if len(fields) < 3:
+                # ts, host, unit, message. A record with fewer columns is a
+                # record the collector could not parse, and dropping it quietly
+                # is how a whole host disappears from an audit.
+                fields = line.rstrip("\n").split("\t", 3)
+                if len(fields) < 4:
                     continue
-                if host and fields[0] != host:
+                if host and fields[1] != host:
                     continue
                 yield name, number, fields
 
@@ -575,8 +601,8 @@ def tool_search(args):
     if mode == "counts":
         counts = {}
         for name, _number, fields in iter_lines(source, host):
-            if pattern.search(fields[2]):
-                host_name = untrusted(fields[0], 60)
+            if pattern.search(fields[3]):
+                host_name = untrusted(fields[1], 60)
                 counts[host_name] = counts.get(host_name, 0) + 1
         ranked = sorted(counts.items(), key=lambda kv: -kv[1])
         return {"mode": "counts", "total": sum(counts.values()),
@@ -584,16 +610,27 @@ def tool_search(args):
     shown = []
     total = 0
     for name, number, fields in iter_lines(source, host):
-        if pattern.search(fields[2]):
+        if pattern.search(fields[3]):
             total += 1
             if len(shown) < cap:
-                # Every column, not just the message. host and unit come from the
-                # shipper rather than from log text, but "mostly safe" is a strange
-                # thing to rely on at the one boundary where text becomes prompt.
-                shown.append("%s | %s | %s" % (untrusted(fields[0], 60),
-                                               untrusted(fields[1], 80),
-                                               untrusted(fields[2], 300)))
-    return {"mode": "content", "total_matches": total, "shown": len(shown), "lines": shown}
+                # The first field is which file the line came from, and that is
+                # not decoration. Searching defaults to all four sources, and two
+                # of them are different days: a match without a source cannot be
+                # called new or old, which is the only question an audit asks.
+                # The first live run proved the cost -- it attributed lines from
+                # the previous window to the current one, correctly quoting text
+                # that was genuinely there and drawing the wrong conclusion.
+                #
+                # Every column is sanitised. host and unit come from the shipper
+                # rather than from log text, but "mostly safe" is a strange thing
+                # to rely on at the one boundary where text becomes prompt.
+                shown.append(" | ".join((name,
+                                         untrusted(fields[0], 20),
+                                         untrusted(fields[1], 60),
+                                         untrusted(fields[2], 80),
+                                         untrusted(fields[3], 300))))
+    return {"mode": "content", "total_matches": total, "shown": len(shown),
+            "columns": "source | utc | host | unit | message", "lines": shown}
 
 
 def tool_read_lines(args):
@@ -608,9 +645,10 @@ def tool_read_lines(args):
     # per-line `continue`, not the walk itself.
     window = itertools.islice(iter_lines(source), offset, offset + limit)
     for _name, _number, fields in window:
-        out.append("%s | %s | %s" % (untrusted(fields[0], 60), untrusted(fields[1], 80),
-                                     untrusted(fields[2], 300)))
+        out.append(" | ".join((untrusted(fields[0], 20), untrusted(fields[1], 60),
+                               untrusted(fields[2], 80), untrusted(fields[3], 300))))
     return {"source": source, "offset": offset, "returned": len(out),
+            "columns": "utc | host | unit | message",
             "exhausted": len(out) < limit, "lines": out}
 
 
@@ -697,8 +735,13 @@ def cmd_audit():
     # One line of data-format convention, because it changes what a match means:
     # without it a model reading a folded traceback sees a literal backslash-n and
     # has to guess, and a wrong guess reads as "nothing unusual here".
-    messages[1]["content"] += ("\n\nFormat: each line is host<TAB>unit<TAB>message. "
-                               "A literal two-character \\n inside a message is a "
+    messages[1]["content"] += ("\n\nFormat: each corpus line is utc<TAB>host<TAB>unit"
+                               "<TAB>message, and search results come back as "
+                               "source | utc | host | unit | message. Two sources cover "
+                               "the current window and one (`errors_prev`) covers the "
+                               "day before, so a match found while searching everything "
+                               "is only evidence of something *new* if the source says "
+                               "so. A literal two-character \\n inside a message is a "
                                "multi-line journal entry folded onto one line, so one "
                                "corpus line can be a whole traceback.")
 

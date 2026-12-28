@@ -302,10 +302,13 @@ entries are folded onto one line and counted (25 in the first run), because a
 newline inside a record would otherwise split it and lose the host and unit
 columns.
 
-The agent gets 14 turns, 660 s plus a 150 s reserve for the final call, 90k
-characters of tool output. A truncated tool result says it was truncated: a
-silently cut match list reads exactly like a complete one, and a model that
-believes it saw everything stops looking.
+The agent gets 12 exploration turns plus up to 3 report-only turns, 660 s plus
+a 150 s reserve for the final call, and 90k characters of tool output. A
+truncated tool result says it was truncated: a silently cut match list reads
+exactly like a complete one, and a model that believes it saw everything stops
+looking. First live run that finished: **8 turns, 16 tool calls, 62,475 lines
+searched, 280 s, 26.7 MB peak**, six concerns and eight "could be new"
+observations, delivered amber in 3.5 kB of Matrix text.
 
 ### Running it by hand
 
@@ -317,6 +320,31 @@ journalctl -u nixaudit-deep-fetch -u nixaudit-deep -u nixaudit-deep-deliver -f
 The chain is `fetch → audit → deliver`, each step gated on the previous one's
 success. A night with no corpus produces no report, and a night with no report
 delivers nothing.
+
+### What the first report got wrong
+
+It said the current window "contains entries dated 2026-12-26" and quoted three
+timestamps. All three timestamps are in the corpus. None of them are in the file
+it named -- they are in `errors_prev`, the day before.
+
+It did not invent them, and that is the part worth keeping in mind when reading
+anything this container produces. Two collector decisions had made the answer
+unknowable: `fetch_logs` threw the Loki timestamp away, so no record in the
+corpus has a time; and `search` with no source filter scans all four files and
+returned `host | unit | message`, with no column saying which one a match came
+from. Two of the four files are different days. So the model quoted real
+evidence and drew a wrong conclusion from it, which is worse than inventing
+something, because the report reads as checked.
+
+Records are now `utc<TAB>host<TAB>unit<TAB>message` and search results carry
+the source file as their first field. Everything else in that report was
+verified by counting the corpus with `grep`: the jitsi videobridge MUC failure
+(17,280 warnings today against 1 line the day before), the nginx LDAP failures
+against kanidm (558), the nsd zone-notify NAME ERRORs (720 today, 780 the day
+before), the security-file host split (13,533 of 14,223), the Forgejo runner
+404s (2,880). That verification step is not optional. **A report from this
+container is a hypothesis with citations, and the citations are worth checking
+because the model cannot always tell which day it is looking at.**
 
 ### Eight rules, none of them the model's opinion
 

@@ -45,6 +45,13 @@ in
 {
   users.groups.nixaudit-lab = { };
 
+  # The two primary groups. Declared explicitly because isSystemUser does not
+  # invent them, and nixpkgs refuses to eval a user whose primary group is
+  # undefined -- which the firewall pre-flight in the deploy caught before
+  # anything on this container was touched.
+  users.groups.nixaudit-postman = { };
+  users.groups.nixaudit-deep = { };
+
   # The postman: fetch, and deliver. It is the only uid here that can touch both
   # the log store and the alerts room, which is exactly why it never runs a
   # model -- there is no conversation in this user for an injected line to join.

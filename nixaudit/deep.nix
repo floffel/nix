@@ -298,6 +298,14 @@ in
   systemd.timers.nixaudit-deep = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
+      # Which unit the timer actually starts. Without this, systemd defaults to
+      # the matching name -- nixaudit-deep.service, the agent -- and the chain
+      # runs backwards from the middle: the agent audits whatever corpus happens
+      # to be on disk, forever, while fetch never wakes up. Nothing would fail,
+      # a report would appear every night, and it would be yesterday's
+      # conclusions about the day before. `systemctl list-timers` is what shows
+      # this, which is why it is in the verification list below.
+      Unit = "nixaudit-deep-fetch.service";
       # After the one-shot auditor (02:00+15m) and the digest (02:45+10m): the
       # agent reads the same logs and should not compete with either, and its
       # report should reach the room after the digest, not before it.

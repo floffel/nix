@@ -6,6 +6,7 @@
     ../common-lxc.nix
     ../hosts.nix
     ./audit.nix
+    ./deep.nix
   ];
 
   # Networking

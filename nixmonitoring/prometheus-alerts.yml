@@ -901,6 +901,151 @@ groups:
             the one in the repository, or the container has not been switched
             since the script changed. Run nixos-rebuild switch on nixaudit.
 
+      - alert: AuditorDeepStale
+        # Timer at 03:15 plus 20m jitter, and the chain can take ~20 minutes, so
+        # 30h is one missed night. Persistent=true means a reboot does not skip
+        # it, so this really means the timer, the chain or the container.
+        #
+        # Warning, not critical, and that is a real trade-off: the deep agent is
+        # the layer that notices what nobody thought to count, so losing it is
+        # losing judgement, not losing a sensor. The deterministic auditor has
+        # its own staleness rule and that one is the one that must stay loud.
+        expr: time() - nixaudit_deep_last_run_timestamp_seconds > 108000
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep fleet audit has not finished for {{ $value | humanizeDuration }}"
+          description: >-
+            systemctl status nixaudit-deep.timer, then journalctl -u
+            nixaudit-deep-fetch.service -u nixaudit-deep.service on nixaudit. The
+            three units run as a chain via OnSuccess=, so a failure in the fetch
+            stops the agent and nothing is delivered -- which is intended, and is
+            why this fires as "stale" rather than as "failed".
+
+      - alert: AuditorDeepFailed
+        # The agent ran and produced nothing. Distinct from stale: here the
+        # machinery is alive and the model is not producing a report, usually
+        # because the gateway is down or the key is missing.
+        expr: nixaudit_deep_ok == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep audit ran and produced no report"
+          description: >-
+            journalctl -u nixaudit-deep.service on nixaudit. A report file is
+            still written in that case and says so, so check
+            /var/lib/nixaudit-lab/reports/ and whether the inference endpoint at
+            192.168.1.196:8123 answered.
+
+      - alert: AuditorDeepEgressOpen
+        # The confinement is what licenses running a model on text an attacker
+        # wrote, so it is probed every night rather than assumed. Each uid aims
+        # at an endpoint its own rule must refuse: the agent probes Loki, the
+        # postman probes the inference gateway.
+        #
+        # Critical, and it also stops the run: lab.py refuses to invoke the
+        # model at all when Loki is reachable from the agent's uid.
+        expr: >-
+          (nixaudit_deep_egress_blocked == 0)
+          or (nixaudit_deep_fetch_egress_blocked == 0)
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A deep-audit uid reached an endpoint it is confined away from"
+          description: >-
+            Read `nft list table inet nixaudit_egress` on nixaudit and the journal
+            of nixaudit-deep.service, which names the endpoint that answered.
+            Treat the container as untrusted until it is fixed: its input is
+            attacker-writable log text and its output was supposed to be one
+            address. A likely cause is a new uid added in nixaudit/deep.nix
+            without a matching line in nixaudit/audit.nix -- an unlisted uid
+            falls through to the chain's policy accept.
+
+      - alert: AuditorDeepFetchFailed
+        # No corpus means no agent run at all (the chain stops), but this fires
+        # on its own so the cause is obvious: Loki unreachable, a query that
+        # broke, or a window that timed out.
+        expr: nixaudit_deep_fetch_ok == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep audit could not collect a corpus"
+          description: >-
+            journalctl -u nixaudit-deep-fetch.service on nixaudit, and whether
+            Loki on nixmonitoring is answering (up{job="loki"}).
+
+      - alert: AuditorDeepSourceEmpty
+        # Per source, because the fetch only calls the night failed when the
+        # whole corpus is empty. One broken pattern removes a whole class of
+        # evidence and leaves every other number looking healthy -- and the agent
+        # cannot report the gap, because what it does not have, it does not have.
+        # All four sources are non-zero on a quiet day (measured: errors ~18k,
+        # security ~8k, warnings ~22k over 24h).
+        expr: nixaudit_deep_corpus_lines == 0
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep audit corpus source {{ $labels.source }} collected nothing"
+          description: >-
+            That pattern's Loki query is broken or the label set changed. Check
+            the SOURCES list in nixaudit/lab.py against what the journal shipper
+            actually sends now.
+
+      - alert: AuditorDeepNotDelivered
+        # The report exists but never reached the room. Without this, a broken
+        # bridge token means the deep audit works perfectly forever and nobody
+        # ever reads it -- the quietest possible way to lose a feature.
+        expr: nixaudit_deep_deliver_ok == 0 and nixaudit_deep_ok == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "A deep audit report exists but was not posted to the alerts room"
+          description: >-
+            journalctl -u nixaudit-deep-deliver.service on nixaudit. Usually
+            /var/lib/secrets/nixaudit-lab/pager-token does not match PAGER_TOKEN
+            in nixmonitoring:/var/lib/secrets/matrix-bridge/webhook.env, or the
+            bridge on 10.20.20.23:9099 is not answering.
+
+      - alert: AuditorDeepBlind
+        # The agent answered in prose instead of using its tools. It still
+        # produces a report, and the report is worthless in exactly the way the
+        # one-shot auditor is worthless -- we would be paying agent prices for a
+        # summary of a summary. Two days, because one night of prose is not a
+        # trend.
+        expr: nixaudit_deep_ok == 1 and nixaudit_deep_tool_calls == 0
+        for: 2d
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep audit has not executed a single tool call for two days"
+          description: >-
+            The gateway stopped honouring tool calls, or the model behind
+            192.168.1.196:8123 was swapped for one that does not. Check
+            nixaudit_deep_turns: turns with zero tool calls means the model is
+            talking about the logs instead of reading them.
+
+      - alert: AuditorDeepCopyStale
+        # The same trick as the auditor and the host scripts: the script reports
+        # its own sha256 and this matcher is the repository's. Bump it in the
+        # same commit as nixaudit/lab.py, and switch nixaudit afterwards, or this
+        # fires against a copy that is current.
+        expr: absent(nixaudit_deep_script_info{sha256="0727d2ffe6a3b7de6b63683f2589230c326d3d7e05b259ba974d4b8f9369cf6b"})
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deep audit is not the copy in the repository"
+          description: >-
+            The lab.py running on nixaudit was built from a different source than
+            the one in the repository, or nixaudit has not been switched since it
+            changed. Run nixos-rebuild switch on nixaudit.
+
   - name: crowdsec
     rules:
       - alert: CrowdSecBanSpike
